@@ -176,3 +176,31 @@ class TestAgentHeartbeat:
             await agent._heartbeat_loop()
             mock_sleep.assert_not_called()
             agent._register.assert_not_called()
+
+
+class TestSSLConfig:
+    def test_mtls_loads_system_default_certs_and_custom_ca(self):
+        """mTLS context must load OS trust store alongside custom Migasfree CA."""
+        import ssl
+
+        mock_ctx = MagicMock()
+        mock_ctx.verify_flags = 0
+
+        with patch('os.path.isfile', return_value=True), patch('ssl.SSLContext', return_value=mock_ctx):
+            cfg = SSLConfig(
+                fqdn='migasfree.example.org',
+                ca_file='/var/migasfree-client/mtls/migasfree.example.org/ca.pem',
+                cert_file='/var/migasfree-client/mtls/migasfree.example.org/cert.pem',
+                key_file='/var/migasfree-client/mtls/migasfree.example.org/key.pem',
+            )
+
+        assert cfg.mtls_enabled is True
+        assert mock_ctx.verify_mode == ssl.CERT_REQUIRED
+        mock_ctx.load_default_certs.assert_called_once_with(ssl.Purpose.SERVER_AUTH)
+        mock_ctx.load_verify_locations.assert_called_once_with(
+            cafile='/var/migasfree-client/mtls/migasfree.example.org/ca.pem'
+        )
+        mock_ctx.load_cert_chain.assert_called_once_with(
+            certfile='/var/migasfree-client/mtls/migasfree.example.org/cert.pem',
+            keyfile='/var/migasfree-client/mtls/migasfree.example.org/key.pem',
+        )

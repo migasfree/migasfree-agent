@@ -120,9 +120,15 @@ class SSLConfig:
             ctx.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
 
         if self.mtls_enabled:
-            # Full mTLS: verify server with custom CA and present client certificate
+            # Full mTLS: trust both OS default CAs (for public/commercial server certs
+            # such as Let's Encrypt or GEANT TLS) and the custom Migasfree CA, while
+            # presenting the mTLS client certificate.
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_REQUIRED
+            try:
+                ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+            except Exception as e:
+                logger.warning(f'Failed to load system default CA certificates: {e}')
             try:
                 ctx.load_verify_locations(cafile=self.ca_file)
             except Exception as e:
