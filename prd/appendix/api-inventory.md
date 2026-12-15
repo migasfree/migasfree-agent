@@ -1,89 +1,113 @@
 # Appendix A: API & WebSocket Message Inventory
 
 > **Type:** API Reference Specs
-> **Last Updated:** 2026-05-24
+> **Last Updated:** 2026-12-15
 
-This reference catalog defines all REST API endpoints and WebSocket messages used during the lifecycle of the Migasfree Agent.
+This reference catalog defines the REST API endpoint and WebSocket JSON messages implemented by `migasfree_agent/agent.py`.
 
 ---
 
 ## 1. REST API Catalog
 
-### 1.1 `POST /manager/v1/private/tunnel/`
+### 1.1 `POST /manager/v1/private/tunnel/register`
 
-Inbounds to the Migasfree Manager to request a Relay server assignment.
+Called by `_fetch_relay_assignment()` against `{manager_url}/register` to request a Relay server assignment.
 
-* **Security**: Mutual TLS (mTLS) Required.
+* **Security**: TLS/mTLS (`cert=(cert_file, key_file)` when `client_cert_enabled`; `verify=ca_file` when `ca_enabled`, `True` if `verify_hostname=True`, `False` only when both `ca_enabled` and `verify_hostname` are `False`).
+* **Timeout**: `5` seconds.
 
-#### Query/Body Parameters
+#### Request Body
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `uuid` | String | Yes | Hardware UUID identifying the system. |
-| `version` | String | Yes | Agent version (e.g., `1.0.12`). |
-| `protocols` | Array[String] | Yes | List of supported tunnel protocols (e.g. `["ssh", "vnc", "rdp"]`). |
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `id` | Integer \| String | Yes | Computer ID (`CID` from `migasfree --quiet info id`, or UUID fallback if `agent_id=None`). |
+| `name` | String | Yes | Local system hostname (`socket.gethostname()`). |
+| `services` | Array[String] | Yes | Active local TCP services detected on `127.0.0.1` (subset of `["ssh", "vnc", "rdp"]`). |
 
-#### Response Schema (Success 200 OK)
-
-```json
-{
-  "status": "success",
-  "relay_url": "wss://relay.migasfree.es/ws/tunnel/",
-  "token": "sec_auth_token_982348a8cf"
-}
-```
-
-#### Response Schema (Error 403 Forbidden)
-
-Returned if mTLS validation fails or the computer UUID is blocked/unregistered:
+#### Response Schema (`200 OK`)
 
 ```json
 {
-  "status": "error",
-  "message": "mTLS Certificate validation failed or computer UUID is not authorized."
+  "relay": "wss://relay.example.org/ws/agent"
 }
 ```
 
 ---
 
-## 2. WebSocket Action Registry
+## 2. WebSocket Message Registry
 
-Once connected to the Relay WebSocket, the following frames are exchanged. All frames must be serialized as JSON strings.
+WebSocket handshake includes header `X-Agent-ID: <str(agent_id)>`. All frames are JSON-encoded text strings using `"type"` as the message discriminator.
 
 ### 2.1 Agent to Relay (Outbound)
 
-#### 2.1.1 `register`
+#### 2.1.1 `register_agent`
 
-Sent immediately upon opening the WebSocket to authenticate the connection.
+Sent upon WebSocket connect and every 60 seconds via `_heartbeat_loop()`.
 
 ```json
 {
-  "action": "register",
-  "token": "sec_auth_token_982348a8cf",
-  "uuid": "4a73752e-c5ee-45df-bbdf-5d556c4d7eb8"
+  "type": "register_agent",
+  "id": 123,
+  "name": "workstation-01 [CID-123]",
+  "services": ["ssh"],
+  "mode": "tcp_tunnel"
 }
 ```
 
 #### 2.1.2 `tunnel_data`
 
-Sends outgoing bytes read from the local TCP service to the Relay.
+Sends hex-encoded TCP bytes read from a local service socket.
 
 ```json
 {
-  "action": "tunnel_data",
+  "type": "tunnel_data",
   "tunnel_id": "c1f7b88e-4a6c-482a-bc96-189fdf2ab765",
-  "data": "aGVsYWxvIHdvcmxk"
+  "origin": "agent",
+  "data": "5353482d322e30"
 }
 ```
 
-#### 2.1.3 `tunnel_close`
+#### 2.1.3 `tunnel_closed`
 
-Notifies the Relay that a local TCP socket has closed.
+Notifies the Relay that a tunnel was closed or failed to open.
 
 ```json
 {
-  "action": "tunnel_close",
+  "type": "tunnel_closed",
   "tunnel_id": "c1f7b88e-4a6c-482a-bc96-189fdf2ab765"
+}
+```
+
+#### 2.1.4 `exec_output`
+
+Streams one decoded UTF-8 line from `stdout` or `stderr`.
+
+```json
+{
+  "type": "exec_output",
+  "exec_id": "e2f7b88e-4a6c-482a-bc96-189fdf2ab765",
+  "stream": "stdout",
+  "data": "Synchronizing...\n"
+}
+```
+
+#### 2.1.5 `exec_complete`
+
+```json
+{
+  "type": "exec_complete",
+  "exec_id": "e2f7b88e-4a6c-482a-bc96-189fdf2ab765",
+  "exit_code": 0
+}
+```
+
+#### 2.1.6 `exec_error`
+
+```json
+{
+  "type": "exec_error",
+  "exec_id": "e2f7b88e-4a6c-482a-bc96-189fdf2ab765",
+  "error": "Command \"rm\" not allowed. Allowed: migasfree"
 }
 ```
 
@@ -91,38 +115,43 @@ Notifies the Relay that a local TCP socket has closed.
 
 ### 2.2 Relay to Agent (Inbound)
 
-#### 2.2.1 `tunnel_create`
-
-Instructs the agent to open a local connection.
+#### 2.2.1 `start_tcp_tunnel`
 
 ```json
 {
-  "action": "tunnel_create",
+  "type": "start_tcp_tunnel",
   "tunnel_id": "c1f7b88e-4a6c-482a-bc96-189fdf2ab765",
-  "protocol": "ssh"
+  "service": "ssh",
+  "client_cn": "admin@migasfree.org"
 }
 ```
 
 #### 2.2.2 `tunnel_data`
 
-Passes incoming bytes to write to the local TCP service.
-
 ```json
 {
-  "action": "tunnel_data",
+  "type": "tunnel_data",
   "tunnel_id": "c1f7b88e-4a6c-482a-bc96-189fdf2ab765",
-  "data": "aGVsYWxvIHdvcmxk"
+  "data": "5353482d322e30"
 }
 ```
 
-#### 2.2.3 `execute_command`
-
-Requests execution of a whitelisted administration command.
+#### 2.2.3 `close_tcp_tunnel`
 
 ```json
 {
-  "action": "execute_command",
-  "execution_id": "e2f7b88e-4a6c-482a-bc96-189fdf2ab765",
-  "command": "migasfree --sync"
+  "type": "close_tcp_tunnel",
+  "tunnel_id": "c1f7b88e-4a6c-482a-bc96-189fdf2ab765"
+}
+```
+
+#### 2.2.4 `execute_command`
+
+```json
+{
+  "type": "execute_command",
+  "exec_id": "e2f7b88e-4a6c-482a-bc96-189fdf2ab765",
+  "command": "migasfree sync",
+  "client_cn": "admin@migasfree.org"
 }
 ```

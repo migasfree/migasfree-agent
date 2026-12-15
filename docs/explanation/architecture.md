@@ -1,6 +1,6 @@
 # Architecture: Deep Dive
 
-This document explains the internal design and lifecycle of the Migasfree Agent. It's intended for developers and maintainers who want to understand how the agent bridges network boundaries using WebSocket tunneling.
+This document explains the internal design and lifecycle of the Migasfree Agent (`migasfree_agent/agent.py`). It's intended for developers and maintainers who want to understand how the agent bridges network boundaries using WebSocket tunneling while preserving strict Python 3.6+ compatibility alongside `migasfree-client`.
 
 ## 🏗️ High-Level Component Model
 
@@ -18,8 +18,9 @@ graph TD
     subgraph "Local Corporate Network"
         subgraph "Endpoint with Agent"
             Agent[Migasfree Agent]
+            ClientCLI[migasfree CLI]
         end
-        
+
         subgraph "Local Services"
             SSH[SSH :22]
             VNC[VNC :5900]
@@ -27,10 +28,11 @@ graph TD
         end
     end
 
-    Agent -- "1. POST /register (mTLS)" --> Manager
+    Agent -- "0. conf --json / info id" --> ClientCLI
+    Agent -- "1. POST /manager/v1/private/tunnel/register" --> Manager
     Manager -- "2. Relay Assignment" --> Agent
-    Agent -- "3. WSS Connect (mTLS)" --> Relay
-    Relay -- "4. Tunnel Data" --> Agent
+    Agent -- "3. WSS Connect (TLS/mTLS)" --> Relay
+    Relay -- "4. Tunnel / Exec Frames" --> Agent
     Agent -- "5. TCP Forwarding" --> SSH
     Agent -- "5. TCP Forwarding" --> VNC
     Agent -- "5. TCP Forwarding" --> RDP
@@ -42,29 +44,28 @@ graph TD
 
 ### 🎢 Tunnel Establishment Flow
 
-The agent's primary task is to maintain a state machine that transitions from discovery to tunnel operation.
-
 ```mermaid
 sequenceDiagram
     participant A as Migasfree Agent
     participant M as Manager (REST)
     participant R as Relay (WebSocket)
-    participant S as Local Service (SSH/VNC)
+    participant S as Local Service (SSH/VNC/RDP)
 
     Note over A, S: Phase 1: Registration
-    A->>M: POST /register (mTLS)
-    M-->>A: 200 OK (relay assignment URL)
-    
+    A->>M: POST /manager/v1/private/tunnel/register
+    M-->>A: 200 OK {"relay": "wss://..."}
+
     Note over A, S: Phase 2: Connection
-    A->>R: WSS Connect (mTLS)
+    A->>R: WSS Connect (Header X-Agent-ID)
     A->>R: JSON type: "register_agent"
-    
+
     Note over A, S: Phase 3: Tunneling
     R->>A: JSON type: "start_tcp_tunnel"
-    A->>S: TCP connect (localhost:port)
-    A-->>R: JSON type: "tunnel_data" (hex)
+    A->>S: TCP connect (127.0.0.1:port)
     S-->>A: Raw Binary
-    A->>R: WebSocket Frames
+    A->>R: JSON type: "tunnel_data" (hex)
+    R-->>A: JSON type: "tunnel_data" (hex)
+    A->>S: Enqueued Raw Binary (via asyncio.Queue)
 ```
 
 ---
@@ -73,25 +74,32 @@ sequenceDiagram
 
 ### Entity-Relationship: Agent State
 
-The agent maintains several logical entities to track its configuration and active tunnels.
-
 ```mermaid
 erDiagram
-    MultiProtocolAgent ||--o{ TunnelInfo : manages
-    MultiProtocolAgent ||--|| SSLConfig : authenticates
-    MultiProtocolAgent ||--|| WebSocketPayload : sends
-    
+    MultiProtocolAgent ||--o{ TunnelInfo : "manages (keyed by tunnel_id)"
+    MultiProtocolAgent ||--|| SSLConfig : configures
+
     TunnelInfo {
-        string tunnel_id
+        StreamReader reader
+        StreamWriter writer
         string service
         int port
         float start_time
+        string client_cn
+        Queue write_queue
+        Task writer_task
     }
-    
+
     SSLConfig {
         string fqdn
-        string cert_file
         string key_file
+        string cert_file
+        string ca_file
+        bool verify_hostname
+        bool ca_enabled
+        bool client_cert_enabled
+        bool mtls_enabled
+        SSLContext context
     }
 ```
 
@@ -99,20 +107,23 @@ erDiagram
 
 ## 🛡️ Security Posture
 
-### mTLS Integrity
+### TLS & mTLS Verification (`Verify_Hostname` & Fail-Closed Loading)
 
-All communication is protected via **Mutual TLS (mTLS)**.
-
-1. The Agent verifies the **Relay's certificate** against the configured CA.
-2. The Relay verifies the **Agent's certificate** to ensure it belongs to a managed computer.
-3. This creates a cryptographically secure "authenticated tunnel" where both ends of the WebSocket are verified identities.
+1. **Configuration Discovery**: `load_migasfree_config()` executes `migasfree --quiet conf --json` (`universal_newlines=True`) to obtain `server`, `api_protocol`, `ca_file`, and `verify_hostname` (matching `Verify_Hostname` in `migasfree-client`, defaulting to `True`). Client `cert.pem` and `key.pem` are resolved from `os.path.dirname(ca_file)`.
+2. **Hostname & CA Verification**:
+   - When `verify_hostname=True` (default), `ctx.check_hostname = True` and `ctx.verify_mode = ssl.CERT_REQUIRED`, trusting OS default CAs plus `ca_file` (if present).
+   - When `verify_hostname=False`, `ctx.check_hostname = False` and the agent logs a warning; if `ca_file` is present, OS public CAs are **not** loaded so trust is pinned strictly to `ca_file`.
+   - `ctx.verify_mode = ssl.CERT_NONE` / `verify=False` is used **only** when neither `ca_file` nor `verify_hostname=True` is available.
+3. **Client Certificate Decoupling & Fail-Closed**: Missing client certificates (`cert.pem`/`key.pem`) do not disable server CA verification. If an existing CA or client cert/key file fails to load, `SSLConfig` raises immediately rather than running with a broken context.
+4. **Python 3.13+ Compatibility**: `_disable_strict_x509_flags()` clears `VERIFY_X509_STRICT` and `VERIFY_X509_PARTIAL_CHAIN` in both `SSLConfig` and `StrictSSLCompatAdapter` for legacy internal CAs.
 
 ### Command Execution
 
-Remote commands are severely restricted:
+Remote commands are strictly restricted:
 
-- **Whitelist Enforcement**: The `ALLOWED_COMMANDS` list is the source of truth.
-- **Subprocess Safety**: Arguments are never blindly passed to a shell; they are split and executed using standard `asyncio` subprocess utilities.
+- **Whitelist Enforcement**: `ALLOWED_COMMANDS = ['migasfree']` is the single source of truth.
+- **No-Shell Execution**: Arguments are split with `shlex.split()` and invoked via `asyncio.create_subprocess_exec` (`stdin=DEVNULL`).
+- **Windows Wrapper Defense**: `get_migasfree_executable()` resolves `migasfree.exe` directly (`PATH`, `App Paths`, `%PROGRAMFILES%\migasfree-client\`, `%PROGRAMFILES(X86)%\migasfree-client\`). `_handle_execute_command()` explicitly refuses `.cmd`/`.bat` wrappers so `cmd.exe /c` is never invoked.
 
 ---
 
@@ -120,42 +131,35 @@ Remote commands are severely restricted:
 
 ### Reconnection Strategy
 
-The agent implements an "infinite retry" loop with exponential backoff logic (simplified to a fixed delay currently) to ensure persistent connectivity.
-
 ```mermaid
 stateDiagram-v2
     [*] --> Registering
-    Registering --> Connecting : Success
-    Registering --> Registering : Failure (Wait REC_DELAY)
-    
+    Registering --> Connecting : Relay URL obtained
+    Registering --> Registering : Failure (Backoff 5s..60s + jitter)
+
     Connecting --> Operational : WS Open
-    Connecting --> Registering : Failure (URL stale)
-    
-    Operational --> Operational : Handling Tunnels
-    Operational --> Registering : WS Close / Error
+    Connecting --> Registering : Failure (Cleanup + Backoff)
+
+    Operational --> Operational : Handling Tunnels & Commands
+    Operational --> Registering : WS Close / Error (Cleanup + Delay)
 ```
+
+- **Backoff with Jitter**: Starts at `RECONNECT_DELAY = 5` seconds and doubles up to `MAX_RECONNECT_DELAY = 60` seconds with `random.uniform(0, 1)` jitter. Even after a normal WebSocket close, the loop sleeps before re-registering to prevent spin loops.
 
 ### Connection Health & Heartbeat
 
-To prevent "zombie" online statuses in Redis (e.g., when the agent crashes or experiences network failure without a clean disconnect), a cooperative heartbeat is active:
+1. **Periodic WS Heartbeats**: While `_ws_is_open()` is `True`, `_heartbeat_loop()` sends `register_agent` every **60 seconds** to keep presence and active local TCP services updated on the Relay.
+2. **Per-Message Isolation**: `_handle_messages()` handles malformed JSON or non-dict payloads per frame without dropping the WebSocket session.
 
-1. **Short-lived initial registration**: When the agent registers with the Manager, the record has a **120-second TTL**.
-2. **Periodic WS Heartbeats**: While connected to the Relay WebSocket, the agent executes a background loop sending `register_agent` frames every **60 seconds**.
-3. **Automatic Redis TTL Refresh**: The Relay handles these periodic frames to dynamically update the agent's Redis key TTL to **300 seconds**, maintaining its online status active. If the connection fails, the key naturally expires, ensuring high reliability of the remote access dashboard.
+### Resource Cleanup & Backpressure
 
-### Resource Cleanup
-
-To prevent memory leaks and "zombie" connections:
-
-- Every tunnel has a timeout for local port checks.
-- Binary streams are explicitly closed when `tunnel_managed` messages arrive.
-- Signal handlers (SIGTERM) ensure graceful shutdown and notification to the Relay.
+- **Disconnect Teardown**: On WebSocket disconnect, `_cleanup_session_resources()` clears `self.websocket = None`, closes every active tunnel in `self.tcp_tunnels`, cancels pending `self.background_tasks`, and terminates/kills any running `execute_command` subprocesses.
+- **No Head-of-Line Blocking**: Inbound `tunnel_data` is pushed via `put_nowait` onto a bounded per-tunnel `asyncio.Queue` (`TUNNEL_WRITE_QUEUE_SIZE = 256`) drained by `_forward_ws_to_service()`; slow tunnels that overflow the queue are closed cleanly without stalling other tunnels.
+- **Shutdown**: `main()` catches `KeyboardInterrupt` and `_async_main()` closes `agent.session` in a `finally` block.
 
 ### Unregistered Client Behavior
 
-If the local machine is not yet registered with Migasfree:
+If the local machine is not yet registered with Migasfree (or `migasfree` CLI fails):
 
-1. **Missing Certificates**: No client mTLS keys (`cert.pem` and `key.pem`) exist in `/var/migasfree-client/mtls/`.
-2. **Missing ID**: The official CLI commands (`migasfree --quiet info id`) fail to return a valid Computer ID (`CID`).
-
-Under these conditions, the agent will throw a `RuntimeError` during startup. When run as a systemd service, this causes the service to exit. Systemd will continuously attempt to restart the agent (according to its restart policy). Once the machine is registered (e.g., after the first `migasfree sync`), the agent automatically recovers, initializes successfully, and connects to the Relay.
+1. `load_migasfree_config()` or `load_migasfree_cid()` raises `RuntimeError` during startup.
+2. Under `systemd` (`Restart=always`, `RestartSec=5`), the service exits and restarts periodically until the computer is registered (e.g., after `migasfree sync`). Missing client mTLS certificates alone log a warning and run in standard TLS mode (still verifying the server per `ca_file` / `Verify_Hostname`).

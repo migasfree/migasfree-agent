@@ -1,69 +1,56 @@
-# Feature 01: Mutual TLS (mTLS) Authentication
+# Feature 01: Mutual TLS (mTLS) & TLS Verification
 
-> **Path:** `migasfree_agent/agent.py` (via `migasfree_client.mtls`)
+> **Path:** `migasfree_agent/agent.py` (`SSLConfig`, `StrictSSLCompatAdapter`, `load_migasfree_config()`, `_async_main()`)
 > **Type:** System Security Requirements
-> **Last Updated:** 2026-05-24
+> **Last Updated:** 2026-12-15
 
 ## 1. Overview
 
-The Migasfree Agent must establish an absolute zero-trust channel with the Migasfree Manager and Relay servers. Security is implemented at the transport layer using mutual TLS (mTLS), which guarantees both client identity verification and server authenticity.
-
-> [!IMPORTANT]
-> The agent does not generate or manage its own keys. Instead, it relies on the pre-existing client certificate infrastructure created by `migasfree-client` during system enrollment.
+The Migasfree Agent establishes TLS 1.2+ transport channels with the Migasfree Manager (HTTP REST) and Relay (WebSocket) servers. Rather than generating or managing keys on its own or importing `migasfree_client` Python modules, the agent discovers TLS paths and verification settings via the `migasfree` CLI (`migasfree --quiet conf --json`).
 
 ---
 
-## 2. Dynamic FQDN & Scheme Parsing
+## 2. CLI Configuration & Hostname Isolation
 
-When parsing the system configuration, the agent discovers the target server using the `Server` property in `/etc/migasfree.conf`.
+At startup, `load_migasfree_config()` executes `migasfree --quiet conf --json` (with `universal_newlines=True` and `SUBPROCESS_TIMEOUT = 15`) and `_async_main()` extracts:
 
-### 2.1 Problem Statement
-
-The `Server` property may be defined as a raw FQDN (`migasfree.es`) or a fully qualified URL containing a scheme (`https://migasfree.es`).
-
-* If a scheme is included, string joining could lead to broken paths (e.g. searching for certificates in `/var/migasfree-client/mtls/https:/migasfree.es/...`).
-* It could also cause URL formatting errors like duplicate schemes (`https://https://migasfree.es/...`).
-
-### 2.2 Functional Requirements
-
-1. **Scheme Extraction**: The agent must extract the protocol (`https` or `http`) to correctly construct API endpoints.
-2. **Clean Hostname Isolation**: The agent must isolate the clean FQDN (without scheme, port, or path parameters) to locate local mTLS certificates.
-3. **Directory Verification**: The certificates are searched dynamically under `/var/migasfree-client/mtls/{fqdn}/` where `{fqdn}` is the isolated hostname.
+* `server` & `api_protocol`: If `server` lacks a scheme, `{api_protocol}://` (default `https`) is prepended before parsing with `urllib.parse.urlparse`. IPv6 hostnames are bracketed (`[{fqdn}]`) when constructing `manager_url`.
+* `ca_file`: Path to the Migasfree CA certificate. When present, `cert.pem` and `key.pem` are resolved inside `os.path.dirname(ca_file)`.
+* `verify_hostname`: Boolean (parsed via `_to_bool()`, default `True`), matching `Verify_Hostname` in `migasfree-client`.
 
 ---
 
-## 3. Python 3.13 Strict SSL Compatibility
+## 3. Verification Policy (`Verify_Hostname` & CA/Client Decoupling)
 
-To maintain backward compatibility with legacy servers while allowing execution on modern Python interpreters (Python 3.13+), the agent incorporates a compatibility layer.
+`SSLConfig` decouples server CA trust (`ca_enabled`) from client certificate authentication (`client_cert_enabled`):
 
-### 3.1 Strict Verification Bypass
-
-In modern Python releases, default SSL settings enforce strict certificate compliance (`VERIFY_X509_STRICT` and `VERIFY_X509_PARTIAL_CHAIN`). In environments with intermediate CAs or legacy certificates, this causes TLS handshakes to fail.
-
-### 3.2 Technical Implementation
-
-The `StrictSSLCompatAdapter` extends `requests.adapters.HTTPAdapter` to customize the `ssl.SSLContext`:
-
-```python
-class StrictSSLCompatAdapter(requests.adapters.HTTPAdapter):
-    def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **kwargs: Any) -> Any:
-        context = ssl.create_default_context()
-        if hasattr(ssl, 'VERIFY_X509_STRICT'):
-            context.verify_flags &= ~ssl.VERIFY_X509_STRICT
-        if hasattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN'):
-            context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
-        kwargs['ssl_context'] = context
-        return super().init_poolmanager(connections, maxsize, block=block, **kwargs)
-```
+1. **Default (`verify_hostname=True`)**:
+   * Sets `ctx.check_hostname = True` and `ctx.verify_mode = ssl.CERT_REQUIRED`.
+   * Loads OS default CA certificates (`ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)`) so public/commercial certificates (e.g., Let's Encrypt, GEANT) validate alongside `ca_file` (when `ca_enabled` is `True`).
+   * For Manager REST calls (`_fetch_relay_assignment`), uses `verify=self.ssl_config.ca_file` if `ca_enabled`, otherwise `verify=True`.
+2. **Trusted Internal Environments (`verify_hostname=False`)**:
+   * Logs an explicit MITM warning.
+   * Sets `ctx.check_hostname = False`.
+   * **Does not** load OS public CAs into `SSLContext` when `ca_enabled` is `True`: pins trust strictly to `self.ca_file` (`ctx.verify_mode = ssl.CERT_REQUIRED`).
+   * Falls back to `ssl.CERT_NONE` / `verify=False` **only** when both `ca_enabled` and `verify_hostname` are `False`.
+3. **Client Certificate Authentication (mTLS)**:
+   * When both `cert.pem` and `key.pem` exist (`client_cert_enabled=True`), `ctx.load_cert_chain(...)` and `requests` `cert=(cert_file, key_file)` are attached.
+   * If `ca_file` or client certificate/key files exist on disk but are unreadable or malformed, loading **fails closed** (raises the underlying exception instead of continuing with a partial context).
 
 ---
 
-## 4. Key Security Controls & Mappings
+## 4. Python 3.13+ Strict X.509 Compatibility & Python 3.6+ TLS Floor
 
-The table below defines the certificate resolution mechanism:
+* `_disable_strict_x509_flags(context)` clears `ssl.VERIFY_X509_STRICT` and `ssl.VERIFY_X509_PARTIAL_CHAIN` when present (Python 3.13+) so internal/legacy CAs lacking modern RFC 5280 Key Usage extensions validate cleanly.
+* `StrictSSLCompatAdapter(requests.adapters.HTTPAdapter)` accepts `verify_hostname`, applies `_disable_strict_x509_flags`, disables `context.check_hostname` when `verify_hostname=False`, and is mounted on `https://`.
+* `SSLConfig._create_context()` enforces TLS 1.2+ using `ssl.TLSVersion.TLSv1_2` on Python 3.7+ or `ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3 | ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1` on Python 3.6.
 
-| File Type | Source Function (migasfree-client) | Default Linux Path | Default Windows Path |
-|-----------|----------------------------------|--------------------|----------------------|
-| **CA Certificate** | `get_mtls_ca_file(server)` | `/var/migasfree-client/mtls/{fqdn}/ca.pem` | `%PROGRAMDATA%/migasfree-client/mtls/{fqdn}/ca.pem` |
-| **Client Certificate** | `get_mtls_cert_file(server)` | `/var/migasfree-client/mtls/{fqdn}/cert.pem` | `%PROGRAMDATA%/migasfree-client/mtls/{fqdn}/cert.pem` |
-| **Client Private Key** | `get_mtls_key_file(server)` | `/var/migasfree-client/mtls/{fqdn}/key.pem` | `%PROGRAMDATA%/migasfree-client/mtls/{fqdn}/key.pem` |
+---
+
+## 5. Key Security Controls & Mappings
+
+| File Type | Resolution Mechanism | Default Linux Path | Default Windows Path |
+|-----------|----------------------|--------------------|----------------------|
+| **CA Certificate** | `ca_file` from `migasfree --quiet conf --json` | `/var/migasfree-client/mtls/{fqdn}/ca.pem` | `%PROGRAMDATA%\migasfree-client\mtls\{fqdn}\ca.pem` |
+| **Client Certificate** | `os.path.join(os.path.dirname(ca_file), 'cert.pem')` | `/var/migasfree-client/mtls/{fqdn}/cert.pem` | `%PROGRAMDATA%\migasfree-client\mtls\{fqdn}\cert.pem` |
+| **Client Private Key** | `os.path.join(os.path.dirname(ca_file), 'key.pem')` | `/var/migasfree-client/mtls/{fqdn}/key.pem` | `%PROGRAMDATA%\migasfree-client\mtls\{fqdn}\key.pem` |

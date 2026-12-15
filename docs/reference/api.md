@@ -1,40 +1,52 @@
 # Reference: Python API & Protocol
 
-Detailed technical reference for the Migasfree Agent's internal APIs and WebSocket communication protocol.
+Detailed technical reference for the Migasfree Agent's internal APIs and WebSocket communication protocol (`migasfree_agent/agent.py`).
 
 ## 🐍 Python Logic (Agent Core)
 
-### MultiProtocolAgent
+### `MultiProtocolAgent`
 
-The central class managing connections and tunnels.
+The central class managing connections, tunnels, and command execution.
 
 #### Initialization
 
 ```python
 class MultiProtocolAgent:
-    def __init__(self, manager_url: str, ssl_config: SSLConfig, agent_id: Optional[int] = None, services: Optional[Dict[str, int]] = None):
-        """Initialize the agent with discovery URL and security context."""
+    def __init__(
+        self,
+        manager_url: str,
+        ssl_config: SSLConfig,
+        agent_id: Optional[Union[int, str]] = None,
+        project: Optional[str] = None,
+        services: Optional[Dict[str, int]] = None,
+    ):
 ```
 
 | Parameter | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `manager_url` | `str` | Yes | Migasfree Manager discovery URL |
-| `ssl_config` | `SSLConfig` | Yes | Security context (mTLS certs) |
-| `agent_id` | `int` | No | Unique CID (system identifier) |
-| `services` | `dict` | No | Map of service names to TCP ports |
+| `manager_url` | `str` | Yes | Migasfree Manager tunnel base URL (e.g. `https://server/manager/v1/private/tunnel`) |
+| `ssl_config` | `SSLConfig` | Yes | Security context (`Verify_Hostname`, CA, and optional mTLS client certs) |
+| `agent_id` | `Optional[Union[int, str]]` | No | Computer ID (`CID`), defaulting to `str(uuid.uuid4())` if omitted |
+| `project` | `Optional[str]` | No | Project name from `migasfree` config (defaults to `'Unknown'`) |
+| `services` | `Optional[Dict[str, int]]` | No | Map of TCP service names to ports (defaults to `DEFAULT_SERVICES`) |
 
-#### Key Methods
+#### Key Methods & Entrypoints
 
-| Method | Return Type | Description |
+| Symbol | Return Type | Description |
 | :--- | :--- | :--- |
-| `connect()` | `None` | Starts the main connection loop, manages the WebSocket handshake, registers the agent, and launches the heartbeat task. |
-| `_heartbeat_loop()` | `None` | Asynchronous loop running in background while connected. Re-sends `register_agent` frames every 60 seconds to maintain the connection status in Redis and dynamically update service availability. |
+| `connect()` | `None` | Main connection loop with exponential backoff + jitter, WebSocket handshake (`X-Agent-ID`), `_heartbeat_loop()`, `_handle_messages()`, and `_cleanup_session_resources()`. |
+| `close()` | `None` | Closes the persistent `requests.Session`. |
+| `_heartbeat_loop()` | `None` | Sends `register_agent` frames every 60 seconds while `_ws_is_open()` is `True`. |
+| `get_migasfree_executable()` | `str` | Resolves `migasfree` on POSIX or `migasfree.exe` directly on Windows (`PATH`, `App Paths`, `%PROGRAMFILES%\migasfree-client\`, `%PROGRAMFILES(X86)%\migasfree-client\`). |
+| `load_migasfree_config()` | `dict` | Runs `migasfree --quiet conf --json` (`universal_newlines=True`, `timeout=SUBPROCESS_TIMEOUT`). |
+| `load_migasfree_cid()` | `int` | Runs `migasfree --quiet info id` (with `sudo -n` fallback on non-root POSIX). |
+| `main()` | `None` | Synchronous CLI entrypoint (`[project.scripts]`) dispatching `_async_main()` via `asyncio.run()` (Python 3.7+) or `run_until_complete()` (Python 3.6). |
 
 ---
 
 ### Data Models (Internal State)
 
-The agent uses several dataclasses (with backports where necessary for Python 3.6 compatibility) to track state.
+The agent uses `@dataclass` (with the `dataclasses` backport on Python 3.6) to track state.
 
 #### `TunnelInfo`
 
@@ -49,11 +61,13 @@ class TunnelInfo:
     port: int
     start_time: float
     client_cn: Optional[str] = None
+    write_queue: Optional[asyncio.Queue] = None
+    writer_task: Optional[asyncio.Task] = None
 ```
 
 #### `SSLConfig`
 
-Security context and mTLS credential management.
+Security context and TLS/mTLS credential management.
 
 ```python
 @dataclass
@@ -62,37 +76,38 @@ class SSLConfig:
     key_file: str
     cert_file: str
     ca_file: str
-    context: ssl.SSLContext
+    verify_hostname: bool = True
+    ca_enabled: bool = field(init=False)
+    client_cert_enabled: bool = field(init=False)
+    mtls_enabled: bool = field(init=False)
+    context: ssl.SSLContext = field(init=False)
 ```
 
 ---
 
 ## 🌐 WebSocket Protocol Reference
 
-All messages are JSON-encoded strings. Binary traffic is hex-encoded for compatibility with standard text-based WebSocket relays.
+All messages are JSON-encoded text strings using `"type"` as the discriminator. Binary TCP payloads are hex-encoded (`data.hex()` / `bytes.fromhex()`).
 
 ### Agent -> Relay (Outgoing)
 
-Messages the agent sends to announce itself and forward traffic.
-
 | Type | Description | Mandatory Fields |
 | :--- | :--- | :--- |
-| `register_agent` | Hello message | `id`, `name`, `services`, `mode` |
-| `tunnel_data` | Forwarded binary data | `tunnel_id`, `data` (hex) |
-| `tunnel_closed` | Bridge was terminated | `tunnel_id` |
-| `exec_output` | CLI stdout/stderr | `exec_id`, `stream`, `data` |
+| `register_agent` | Hello / heartbeat frame | `id`, `name`, `services`, `mode` (`"tcp_tunnel"`) |
+| `tunnel_data` | Forwarded binary data | `tunnel_id`, `origin` (`"agent"`), `data` (hex) |
+| `tunnel_closed` | Bridge closed or rejected | `tunnel_id` |
+| `exec_output` | CLI `stdout`/`stderr` line | `exec_id`, `stream`, `data` |
 | `exec_complete` | Process finished | `exec_id`, `exit_code` |
+| `exec_error` | Execution validation/runtime error | `exec_id`, `error` |
 
 ### Relay -> Agent (Incoming)
 
-Commands and traffic arriving from the controller.
-
 | Type | Description | Resulting Action |
 | :--- | :--- | :--- |
-| `start_tcp_tunnel` | Controller request | Bridge to local TCP port |
-| `tunnel_data` | Controller traffic | Write to local TCP socket |
-| `close_tcp_tunnel` | Controller disconnect | Close TCP socket & cleanup |
-| `execute_command` | Remote CLI request | Execute after whitelist check |
+| `start_tcp_tunnel` | Controller request | Open loopback TCP connection and spawn reader/writer tasks |
+| `tunnel_data` | Controller traffic | Enqueue decoded bytes into per-tunnel `asyncio.Queue` |
+| `close_tcp_tunnel` | Controller disconnect | Close TCP socket, cancel writer task, and send `tunnel_closed` |
+| `execute_command` | Remote CLI request | Parse via `shlex.split`, check `ALLOWED_COMMANDS`, execute `migasfree` without shell |
 
 ---
 
@@ -100,22 +115,30 @@ Commands and traffic arriving from the controller.
 
 ### Manager API
 
-The "discovery" endpoint that assigns agents to relays.
+The discovery endpoint that assigns agents to relays (`_fetch_relay_assignment()`):
 
-- **URL**: `/manager/v1/private/tunnel/register`
+- **URL**: `/manager/v1/private/tunnel/register` (`{manager_url}/register`)
 - **Method**: `POST`
-- **Auth**: mTLS (Client Certificate)
+- **Payload**: `{"id": <agent_id>, "name": <hostname>, "services": [...]}`
+- **Response**: `{"relay": "wss://..."}`
+- **Auth / TLS**: Sends `cert=(cert_file, key_file)` when `client_cert_enabled` is `True`; verifies server with `ca_file` when `ca_enabled`, system trust store when `verify_hostname=True`, and `verify=False` only when both `ca_enabled` and `verify_hostname` are `False`.
 
 ---
 
 ## ⚙️ Static Configuration (Constants)
 
-The following constants govern the agent's behavior:
-
 | Constant | Default | Description |
 | :--- | :--- | :--- |
-| `RECONNECT_DELAY` | 5s | Interval between retries |
-| `PORT_CHECK_TIMEOUT` | 0.5s | Timeout to check local port status |
-| `BUFFER_SIZE` | 8192 | Size of TCP read buffer |
+| `DEFAULT_SERVICES` | `{'ssh': 22, 'vnc': 5900, 'rdp': 3389}` | Supported TCP tunnel services |
+| `RECONNECT_DELAY` | `5` | Initial reconnect delay (seconds) |
+| `MAX_RECONNECT_DELAY` | `60` | Maximum exponential backoff delay (seconds) |
 | `ALLOWED_COMMANDS` | `['migasfree']` | Whitelist for remote execution |
-| `PING_INTERVAL` | 20s | WebSocket keepalive ping |
+| `PORT_CHECK_TIMEOUT` | `0.5` | Timeout to probe local TCP service ports (seconds) |
+| `TUNNEL_CONNECT_TIMEOUT` | `5.0` | Timeout for `asyncio.open_connection` (seconds) |
+| `SUBPROCESS_TIMEOUT` | `15` | Timeout for `migasfree conf` / `info id` startup calls (seconds) |
+| `COMMAND_EXEC_TIMEOUT` | `1800` | Maximum runtime for remote `execute_command` (seconds) |
+| `MAX_CONCURRENT_TUNNELS` | `50` | Maximum simultaneous active TCP tunnels |
+| `MAX_CONCURRENT_COMMANDS` | `10` | Maximum simultaneous background commands |
+| `TUNNEL_WRITE_QUEUE_SIZE` | `256` | Bounded per-tunnel write queue capacity |
+| `BUFFER_SIZE` | `8192` | TCP read chunk size (bytes) |
+| `WEBSOCKET_CONFIG` | `ping_interval=20, ping_timeout=60, close_timeout=10, max_size=10**7` | Default kwargs passed to `websockets.connect()` |

@@ -1,12 +1,12 @@
 # Feature 03: WebSocket Tunneling Protocol
 
-> **Path:** `migasfree_agent/agent.py` (via `MultiProtocolAgent` and `tunnel_handler`)
+> **Path:** `migasfree_agent/agent.py` (`MultiProtocolAgent._handle_tcp_tunnel`, `_forward_service_to_ws`, `_forward_ws_to_service`, `_write_tcp_tunnel`, `_close_tcp_tunnel`, `_handle_messages`)
 > **Type:** Networking & Stream Encapsulation
-> **Last Updated:** 2026-05-24
+> **Last Updated:** 2026-12-15
 
 ## 1. Overview
 
-The core function of the Migasfree Agent is to establish a secure reverse tunnel. It acts as a local proxy, receiving binary payload packets from a WebSocket stream, decapsulating them, and sending them to local loopback ports (SSH, VNC, RDP). Simultaneously, it reads from the local service sockets and encapsulates the streams into WebSocket frames.
+The core function of the Migasfree Agent is reverse TCP tunneling. It multiplexes multiple concurrent local TCP connections over a single persistent WebSocket using JSON text frames with **hex-encoded** binary payloads.
 
 ```mermaid
 graph LR
@@ -18,78 +18,92 @@ graph LR
     end
     subgraph Client Machine
         Agent[Migasfree Agent]
-        LocalPort[Local Service e.g., SSH Port 22]
+        LocalPort["Local Service (127.0.0.1:22 / 5900 / 3389)"]
     end
-    
+
     Browser -- Raw TCP --> RelayWS
-    RelayWS -- WebSocket Frames --> Agent
-    Agent -- Decapsulated TCP --> LocalPort
+    RelayWS -- "JSON Text Frames (hex data)" --> Agent
+    Agent -- Raw TCP --> LocalPort
 ```
 
 ---
 
 ## 2. Multi-Protocol Service Port Matrix
 
-The agent listens to instructions from the Relay to target specific local services. The standard port mappings are:
+`DEFAULT_SERVICES` maps supported TCP tunnel service names to local loopback ports:
 
-| Protocol Name | Default Port | Target Local Service | Purpose |
-|---------------|--------------|----------------------|---------|
-| **SSH** | `22` | `/usr/sbin/sshd` | Secure remote shell access & file transfers |
-| **VNC** | `5900` | Local VNC Server | Desktop screen-sharing (primarily Linux) |
-| **RDP** | `3389` | Remote Desktop Service | Native Windows desktop sharing |
+| Service Name | Default Port | Target Local Service | Purpose |
+|--------------|--------------|----------------------|---------|
+| `ssh` | `22` | OpenSSH (`sshd`) | Secure remote shell access & file transfers |
+| `vnc` | `5900` | Local VNC Server | Desktop screen-sharing |
+| `rdp` | `3389` | Remote Desktop Service | Native Windows desktop sharing |
+
+Non-TCP capabilities (such as remote execution via `execute_command`) do not appear in `DEFAULT_SERVICES`; `_handle_tcp_tunnel` rejects unknown services or ports `<= 0`.
 
 ---
 
 ## 3. Tunnel Packet Protocol (JSON Frame Schemas)
 
-All tunnel operations are multiplexed over a single WebSocket connection using a lightweight JSON framing protocol.
+All tunnel operations use the `"type"` discriminator over JSON WebSocket messages.
 
-### 3.1 `tunnel_create` (Inbound Request)
-
-The Relay instructs the agent to open a new connection to a local service:
+### 3.1 `start_tcp_tunnel` (Inbound: Relay -> Agent)
 
 ```json
 {
-  "action": "tunnel_create",
+  "type": "start_tcp_tunnel",
   "tunnel_id": "c1f7b88e-4a6c-482a-bc96-189fdf2ab765",
-  "protocol": "ssh"
+  "service": "ssh",
+  "client_cn": "admin@migasfree.org"
 }
 ```
 
-* **`tunnel_id`**: Unique session UUID identifying this specific terminal or desktop session.
-* **`protocol`**: The target service protocol. The agent dynamically routes to the corresponding port based on the matrix.
+* **`tunnel_id`**: Non-empty string uniquely identifying the tunnel session. Duplicate or empty IDs are ignored/rejected.
+* **`service`**: Target service key in `self.services` (defaults to `'ssh'`).
+* **`client_cn`**: Optional administrator certificate Common Name for audit logging.
 
 ### 3.2 `tunnel_data` (Bi-directional Data Payload)
 
-Payload frames encapsulate the raw TCP stream data, encoded as Base64:
+Binary TCP chunks (`BUFFER_SIZE = 8192`) are hex-encoded (`data.hex()` / `bytes.fromhex(data_hex)`).
+
+* **Outbound (Agent -> Relay)**:
 
 ```json
 {
-  "action": "tunnel_data",
+  "type": "tunnel_data",
   "tunnel_id": "c1f7b88e-4a6c-482a-bc96-189fdf2ab765",
-  "data": "SGVsbG8gV29ybGQh..."
+  "origin": "agent",
+  "data": "5353482d322e30"
 }
 ```
 
-* **`data`**: Base64 encoded binary TCP payload. Upon receipt, the agent decodes this field and writes the raw bytes directly to the local service socket.
-
-### 3.3 `tunnel_close` (Bi-directional Closure)
-
-Sent by either the Relay (e.g. administrator closed the tab) or the Agent (e.g. SSH daemon terminated):
+* **Inbound (Relay -> Agent)**:
 
 ```json
 {
-  "action": "tunnel_close",
+  "type": "tunnel_data",
+  "tunnel_id": "c1f7b88e-4a6c-482a-bc96-189fdf2ab765",
+  "data": "5353482d322e30"
+}
+```
+
+### 3.3 `close_tcp_tunnel` / `tunnel_closed` (Closure)
+
+* **Inbound (`close_tcp_tunnel`)**: Instructs the agent to close the local socket for `tunnel_id`.
+* **Outbound (`tunnel_closed`)**: Sent when the local socket closes, fails to connect (`OSError` / timeout), exceeds capacity, or hits backpressure overflow:
+
+```json
+{
+  "type": "tunnel_closed",
   "tunnel_id": "c1f7b88e-4a6c-482a-bc96-189fdf2ab765"
 }
 ```
 
 ---
 
-## 4. Connection Lifecycle & Memory Management
+## 4. Concurrency, Backpressure & Lifecycle Controls
 
-To maintain system stability and prevent resource leaks, the agent enforces strict controls:
-
-* **Concurrency**: Multiple tunnels (e.g., an SSH terminal session and a VNC desktop stream) must run concurrently without blocking each other.
-* **Socket Cleanup**: If a socket encounters an exception or close signal, the agent must immediately close the corresponding local TCP socket, remove the `tunnel_id` entry from the internal active tunnels dictionary, and send a `tunnel_close` notification to the Relay.
-* **Stream Buffer Limits**: Frame sizes are strictly capped (default `10**7` bytes) to prevent memory exhaustion during heavy data transfers.
+* **Bounded Concurrency**: `MAX_CONCURRENT_TUNNELS = 50`; `asyncio.open_connection('127.0.0.1', port)` is bounded by `TUNNEL_CONNECT_TIMEOUT = 5.0` seconds.
+* **No Head-of-Line Blocking**: Each tunnel maintains a bounded `asyncio.Queue(maxsize=TUNNEL_WRITE_QUEUE_SIZE)` (`256` chunks) drained asynchronously by `_forward_ws_to_service()`. If a slow local service fills the queue (`asyncio.QueueFull`), the agent closes that tunnel without stalling `_handle_messages()` or other tunnels.
+* **Malformed Frame Isolation**: `_handle_messages()` catches per-message `json.JSONDecodeError` / schema errors and ignores invalid frames without dropping the WebSocket session.
+* **Disconnect Cleanup**: `_cleanup_session_resources()` closes all open `tcp_tunnels` and cancels all background forwarding tasks on WebSocket disconnect.
+* **WebSocket Frame Limit**: `WEBSOCKET_CONFIG['max_size'] = 10**7` (10 MB).

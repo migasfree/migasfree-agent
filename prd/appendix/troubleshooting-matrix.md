@@ -1,7 +1,7 @@
 # Appendix B: Platform-Specific Compatibility & Privilege Matrix
 
 > **Type:** Administration & Operations Guide
-> **Last Updated:** 2026-05-24
+> **Last Updated:** 2026-12-15
 
 This reference matrix summarizes operational privileges, platform differences (Linux vs. Windows), and troubleshooting strategies.
 
@@ -9,28 +9,28 @@ This reference matrix summarizes operational privileges, platform differences (L
 
 ## 1. Cross-Platform Operational Matrix
 
-The agent runs natively on both Linux distributions and Windows environments, utilizing platform-specific service wrapper and loopback routing mechanisms.
+The agent runs on both Linux and Windows (Python 3.6+ runtime compatibility aligned with `migasfree-client`), utilizing platform-specific service wrappers and loopback routing.
 
 | Operational Aspect | Linux Platform | Windows Platform |
 |--------------------|----------------|------------------|
-| **Executable/Service** | `systemd` daemon (`migasfree-agent.service`) | NSSM wrapper (`migasfree-agent`) |
-| **Default Configuration Path** | `/etc/migasfree.conf` | `%PROGRAMDATA%/wpt/wpt.conf` or dynamic system registry keys |
-| **Client SSL Certificate Path** | `/var/migasfree-client/mtls/{server}/` | `%PROGRAMDATA%/migasfree-client/mtls/{server}/` |
+| **Executable/Service** | `systemd` daemon (`migasfree-agent.service`) | Frozen `migasfree-agent.exe` via NSSM / `schtasks` (WPT) or Python service |
+| **Configuration Discovery** | `migasfree --quiet conf --json` (reads `/etc/migasfree-client/migasfree.conf`) | `migasfree --quiet conf --json` (resolves `migasfree.exe` via `PATH` / `App Paths` / `%PROGRAMFILES%\migasfree-client\` or `%PROGRAMFILES(X86)%\migasfree-client\`) |
+| **Client SSL Certificate Path** | Derived from `ca_file` (`/var/migasfree-client/mtls/{fqdn}/`) | Derived from `ca_file` (`%PROGRAMDATA%\migasfree-client\mtls\{fqdn}\`) |
 | **Default SSH Port Forward** | `22` (routes to `sshd`) | `22` (routes to OpenSSH Server service) |
 | **Desktop screen-sharing** | `5900` (VNC server) | `3389` (Remote Desktop / RDP) |
-| **System Privileges Required** | `root` user | `Administrator` (elevated command prompt) |
+| **System Privileges Required** | `root` user (falls back to `sudo -n` for `info id`) | `SYSTEM` / Administrator |
 
 ---
 
 ## 2. Security Privilege Constraints
 
-Remote terminal command executions (`execute_command`) and local socket tunneling require elevated system privileges:
+Remote command executions (`execute_command`) and local socket tunneling require elevated system privileges:
 
 > [!CAUTION]
-> **Privilege Escalation Risk**:
+> **Privilege Escalation Defenses**:
 >
-> * **Linux**: The agent daemon runs under root privileges to execute commands (like `migasfree` package sync) and bind to local sockets. To prevent security vulnerabilities, any remote executions MUST be strictly whitelisted and audited.
-> * **Windows**: The agent service runs under the `LocalSystem` account. Administrative command execution uses standard Windows shell commands and PowerShell under a secure SYSTEM context.
+> * **Linux**: The agent daemon runs as `root` to execute `migasfree` administrative commands. Execution is strictly restricted to `ALLOWED_COMMANDS = ['migasfree']` via `asyncio.create_subprocess_exec` (`shlex.split`, no shell).
+> * **Windows**: The agent service runs under `LocalSystem`. It resolves `migasfree.exe` directly and explicitly **refuses** `.cmd`/`.bat` wrappers during `execute_command` so `cmd.exe /c` is never invoked.
 
 ---
 
@@ -38,12 +38,17 @@ Remote terminal command executions (`execute_command`) and local socket tunnelin
 
 ### 3.1 Scenario A: SSL Path Handshake Failure (`https:/migasfree.es` Invalid Path)
 
-* **Symptom**: The agent logs traceback errors when trying to locate certificates or fails to resolve the `/var/migasfree-client/mtls/` folder.
-* **Root Cause**: The configured server variable inside `migasfree.conf` contains an explicit protocol prefix (e.g. `Server = https://migasfree.es`), causing path joining to produce an invalid directory with single slashes (like `https:/migasfree.es`).
-* **Resolution**: The parsing logic extracted in version `1.0.12` uses `urllib.parse.urlparse` to dynamically clean the hostname and isolate the raw FQDN (`migasfree.es`) for certificate loading. Ensure the agent version is updated to `1.0.12`.
+* **Symptom**: Certificate lookup fails or URLs have duplicate schemes when `Server` in `migasfree.conf` includes a protocol prefix (`https://migasfree.es`).
+* **Root Cause**: Raw string concatenation without `urlparse`.
+* **Resolution**: Fixed since `1.0.12` using `urllib.parse.urlparse` (with bracketed IPv6 host handling in `1.4.1+`). Ensure the agent is up to date.
 
-### 3.2 Scenario B: Port Binding Collision (Port 22/5900/3389 Unavailable)
+### 3.2 Scenario B: Port Unavailable (`start_tcp_tunnel` Refused / Timeout)
 
-* **Symptom**: The agent logs traceback socket errors when a `tunnel_create` command is received.
-* **Root Cause**: The targeted remote port (e.g. 22 for SSH) is not listening locally on the system loopback interface (`127.0.0.1`), or another local process has exclusively bound to the port.
-* **Resolution**: Verify that the corresponding local system service (SSH daemon, VNC server, or RDP service) is running and configured to accept local connections.
+* **Symptom**: The agent logs `Error connecting to local service <service>` and sends `tunnel_closed` when a `start_tcp_tunnel` command arrives.
+* **Root Cause**: The local service (`22`, `5900`, `3389`) is not listening on `127.0.0.1`, or connection timed out after `TUNNEL_CONNECT_TIMEOUT` (`5.0`s).
+* **Resolution**: Verify the local service daemon is running and accepting connections on `127.0.0.1`.
+
+### 3.3 Scenario C: Internal Self-Signed Certificate Hostname Mismatch
+
+* **Symptom**: TLS verification fails with hostname mismatch against an internal server/relay.
+* **Resolution**: Configure `Verify_Hostname = False` in `migasfree-client` (`migasfree conf --verify-hostname false`). The agent reads `verify_hostname` from `migasfree --quiet conf --json` and pins validation strictly to `ca_file` (without trusting OS public CAs).

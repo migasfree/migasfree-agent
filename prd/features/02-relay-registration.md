@@ -1,12 +1,12 @@
 # Feature 02: Relay Registration & Discovery
 
-> **Path:** `migasfree_agent/agent.py` (via `main()` and `fetch_relay_assignment()`)
+> **Path:** `migasfree_agent/agent.py` (`load_migasfree_cid()`, `MultiProtocolAgent._fetch_relay_assignment()`, `_register()`, `_heartbeat_loop()`, `connect()`)
 > **Type:** Integration & Handshake Protocol
-> **Last Updated:** 2026-05-24
+> **Last Updated:** 2026-12-15
 
 ## 1. Overview
 
-Before establishing any secure WebSocket tunnels, the Migasfree Agent must dynamically discover its assigned Relay server. The Migasfree Manager acts as the orchestrator, balancing active agent loads and routing access requests to specific Relay nodes.
+Before establishing any reverse TCP tunnels, the Migasfree Agent obtains its local Computer ID (`CID`) via `migasfree --quiet info id` and contacts the Migasfree Manager to discover its assigned Relay WebSocket URL.
 
 ```mermaid
 sequenceDiagram
@@ -14,16 +14,17 @@ sequenceDiagram
     participant Manager as Migasfree Manager (REST)
     participant Relay as Migasfree Relay (WS)
 
-    Note over Agent: Discover local UUID & Server URL
-    Agent->>Manager: POST /manager/v1/private/tunnel/ (mTLS)
-    Note right of Manager: Validate client certificates<br/>Retrieve active sessions
-    Manager-->>Agent: JSON Response (Relay WebSocket URL, Auth Token)
-    
+    Note over Agent: Obtain CID via `migasfree --quiet info id`
+    Agent->>Manager: POST /manager/v1/private/tunnel/register (TLS/mTLS)
+    Manager-->>Agent: 200 OK {"relay": "wss://..."}
+
     rect rgb(220, 240, 255)
-        Note over Agent, Relay: WebSocket Tunnel Flow
-        Agent->>Relay: Establish WebSocket connection
-        Agent->>Relay: Send registration frame (Token)
-        Relay-->>Agent: Connection Ack (Tunnel Ready)
+        Note over Agent, Relay: WebSocket Connection & Heartbeat
+        Agent->>Relay: WSS Connect (Header X-Agent-ID: <cid>)
+        Agent->>Relay: JSON {"type": "register_agent", "id": ..., "mode": "tcp_tunnel", ...}
+        loop Every 60s while WS open
+            Agent->>Relay: JSON {"type": "register_agent", ...}
+        end
     end
 ```
 
@@ -33,76 +34,64 @@ sequenceDiagram
 
 ### 2.1 The Tunnel Registration Request
 
-* **Endpoint**: `{manager_url}/v1/private/tunnel/`
+* **Endpoint**: `{manager_url}/register` (where `manager_url` is `{protocol}://{host_part}{port_str}/manager/v1/private/tunnel`)
 * **HTTP Method**: `POST`
-* **Authentication**: Mutual TLS (mTLS) client certificate.
-* **Content-Type**: `application/json`
+* **Timeout**: `5` seconds
+* **Authentication**: Client certificate (`cert.pem`, `key.pem`) when `client_cert_enabled` is `True`; server verification per `ca_file` / `verify_hostname`.
 
 #### Request Payload
 
-The agent gathers local system configuration parameters to register:
-
 ```json
 {
-  "uuid": "4a73752e-c5ee-45df-bbdf-5d556c4d7eb8",
-  "version": "1.0.12",
-  "protocols": ["ssh", "vnc", "rdp"],
-  "platform": "linux"
+  "id": 123,
+  "name": "workstation-01",
+  "services": ["ssh", "vnc"]
 }
 ```
 
-* **`uuid`**: The unique computer hardware UUID stored in `/etc/migasfree.conf` or `/var/migasfree-client/uuid`.
-* **`version`**: The agent runtime version (extracted from `pyproject.toml`).
-* **`protocols`**: Supported remote access services installed on the device.
+* **`id`**: Integer Computer ID (`CID`) retrieved by `load_migasfree_cid()` (`migasfree --quiet info id`, with `sudo -n` fallback on non-root POSIX), or a UUID string if `MultiProtocolAgent` is instantiated directly with `agent_id=None`.
+* **`name`**: Local hostname (`socket.gethostname()`).
+* **`services`**: Active local TCP services detected by probing `127.0.0.1:<port>` (`PORT_CHECK_TIMEOUT = 0.5`).
 
 ---
 
-## 3. Manager Response & Mapping
+## 3. Manager Response & Relay Connection
 
-Upon successful certificate validation and database lookup, the Manager returns a JSON response directing the agent to its active tunnel assignment.
+The Manager returns a JSON object containing the Relay WebSocket URL:
 
 ```json
 {
-  "status": "success",
-  "relay_url": "wss://relay.migasfree.es/ws/tunnel/",
-  "token": "sec_auth_token_982348a8cf",
-  "keepalive": 30
+  "relay": "wss://relay.example.org/ws/agent"
 }
 ```
 
-### 3.1 Field Mappings & Behavior
+Upon receiving `relay`:
 
-* **`relay_url`**: The secure WebSocket gateway address. The scheme must be `wss://` (or `ws://` in test setups).
-* **`token`**: A temporary security token passed in the initial WebSocket frame to authorize the connection.
-* **`keepalive`**: The interval (in seconds) at which the agent must send ping frames to maintain firewall session states.
+1. **WebSocket Handshake**: Connects to `server_url` passing HTTP header `{'X-Agent-ID': str(self.agent_id)}` (`additional_headers` on `websockets` v14+ or `extra_headers` on older versions, detected via `inspect.signature` with version `>= 14` fallback) and `WEBSOCKET_CONFIG` (`ping_interval=20`, `ping_timeout=60`, `close_timeout=10`, `max_size=10**7`).
+2. **Registration Frame**: Calls `_register()`, sending:
+
+   ```json
+   {
+     "type": "register_agent",
+     "id": 123,
+     "name": "workstation-01 [CID-123]",
+     "services": ["ssh"],
+     "mode": "tcp_tunnel"
+   }
+   ```
 
 ---
 
-## 4. Reconnection & Resilience Logic
+## 4. Reconnection & Lifecycle Cleanup
 
-To survive temporary network outages, VPN disconnects, or system sleeps, the agent implements a robust retry mechanism:
+To survive temporary network outages without spinning tightly against the Manager/Relay:
 
-> [!TIP]
-> **Retry Backoff Algorithm**:
->
-> 1. On initial disconnect, wait 5 seconds.
-> 2. For consecutive failures, double the delay (10s, 20s, 40s) up to a maximum of **60 seconds**.
-> 3. Periodically re-query the Manager `/tunnel/` endpoint, in case the client has been assigned to a different Relay node.
+* **Exponential Backoff with Jitter**: Initial `RECONNECT_DELAY = 5` seconds, doubling on consecutive failed cycles up to `MAX_RECONNECT_DELAY = 60` seconds, plus `random.uniform(0, 1)` seconds of jitter. Even after a clean WebSocket close, the loop sleeps `delay + jitter` before re-registering.
+* **Session Teardown**: On WebSocket disconnect (`connect()` `finally` block), `_cleanup_session_resources()` clears `self.websocket = None`, closes all active entries in `self.tcp_tunnels`, and cancels/awaits all pending `self.background_tasks` (including active command subprocesses).
 
 ---
 
 ## 5. Heartbeat & Redis TTL Expiration
 
-To maintain real-time reliability of the agent's online/offline status, a cooperative heartbeat and expiration mechanism is implemented:
-
-### 5.1 Manager Registry Expiration (TTL)
-
-* When the agent registers with the Manager via the initial HTTP `POST /register`, the registry entry is saved in Redis (`agent:<id>`) with an explicit Time-To-Live (TTL) of **120 seconds** (`ex=120`).
-* If the agent fails to successfully connect to the Relay's WebSocket within 120 seconds, the entry is automatically purged from Redis, avoiding false positives.
-
-### 5.2 Active Connection Heartbeat
-
-* Once the WebSocket connection is active, the agent starts an asynchronous background loop (`_heartbeat_loop()`).
-* Every **60 seconds**, the agent sends a `register_agent` frame over the WebSocket.
-* Upon receiving this heartbeat frame, the Relay refreshes the agent's presence and updates the Redis key's TTL to **300 seconds** (`ex=300`), which is also refreshed every 30 seconds by the Relay's internal monitoring service.
-* Any dynamic change in the local service ports (such as SSH, VNC, RDP) is detected and reported during these heartbeats, ensuring the central management UI always displays accurate, up-to-date service availability.
+* **Active Connection Heartbeat**: Once connected, `_heartbeat_loop()` wakes every **60 seconds** while `_ws_is_open()` is `True` (checking `.closed` on `websockets` v10–v13 or `.state is State.OPEN` on v14+) and calls `await self._register()`.
+* This refreshes agent presence and active local service availability on the Relay.

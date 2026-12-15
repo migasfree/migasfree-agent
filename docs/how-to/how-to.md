@@ -107,8 +107,9 @@ build.bat 1.2.0
 | Issue | Check | Solution |
 | :--- | :--- | :--- |
 | **"Manager error: 401"** | Client certs | Check if `migasfree-client` is registered. |
-| **"No relay assigned"** | Manager server | Verify the Manager has available Relays. |
-| **"VNC port closed"** | Local service | Ensure `vnc-server` is running on :5900. |
+| **"Manager error: ..."** | Manager / client certs | Verify Manager reachability and check if `migasfree-client` is registered. |
+| **"Error connecting to local service vnc: ..."** | Local service | Ensure `vnc-server` is running and listening on `127.0.0.1:5900`. |
 | **"Python 3.6 error"** | Dependencies | Ensure `dataclasses` backport is installed. |
-| **"Error connecting to local service exec: [WinError 10049]"** | Windows Port 0 | Harmless. Windows considers port 0 invalid for TCP. Exec commands use WebSocket directly. |
+| **"TLS hostname verification failed"** | Internal self-signed cert | Set `Verify_Hostname = False` in `migasfree-client` (`migasfree conf --verify-hostname false`) so the agent pins strictly to `ca_file`. |
+| **"Refusing to execute batch wrapper"** | Windows `migasfree.cmd` | Ensure `migasfree.exe` is installed (`%PROGRAMFILES%\migasfree-client\migasfree.exe` or on `PATH`). |
 | **"Command completed with exit code 1: migasfree sync"** | Administrator privileges | Run manual commands from an **Elevated Command Prompt** or deploy as an **NSSM Windows Service**. |

@@ -18,7 +18,7 @@ Before we begin, ensure you have:
 
 > [!IMPORTANT]
 > **What if the client is not registered yet?**
-> The agent relies completely on the client's local mTLS certificates and configuration to run. If the client is not registered, the agent will fail to start (raising a `RuntimeError` due to missing Computer ID or SSL certificates). If run as a systemd service, it will exit and restart periodically until the computer is registered (`migasfree sync`).
+> The agent retrieves its configuration and Computer ID (`CID`) via the `migasfree` CLI. If the client is not registered or the CLI fails to return a CID, the agent will raise a `RuntimeError` at startup. If run as a systemd service, it will exit and restart periodically until the computer is registered (`migasfree sync`). If only the mTLS client certificates are absent, the agent logs a warning and connects without client-certificate authentication while still verifying the server according to `ca_file` and `Verify_Hostname`.
 
 ---
 
@@ -44,9 +44,10 @@ The agent will automatically attempt to register itself with the manager.
 2. **Look for successful registration**:
 
     ```text
-    INFO  [migasfree-agent] Successfully registered with manager
-    INFO  [migasfree-agent] Relay assignment: wss://relay.example.com/agent
-    INFO  [migasfree-agent] WebSocket connection established
+    2026-12-15 10:00:00 - INFO - Contacting Manager at https://migasfree.example.com/manager/v1/private/tunnel
+    2026-12-15 10:00:00 - INFO - Connecting to wss://relay.example.com/agent
+    2026-12-15 10:00:00 - INFO - Connection established
+    2026-12-15 10:00:00 - INFO - Agent registered: 123
     ```
 
 ## 🚀 Step 3: Test a Remote Tunnel
@@ -57,8 +58,7 @@ Once the agent is "Green" (Connected) in the Migasfree Manager dashboard:
 2. **Check the agent logs** again. You should see the tunnel creation:
 
     ```text
-    INFO  [migasfree-agent] Starting TCP tunnel for service: ssh
-    INFO  [migasfree-agent] Local connection to 127.0.0.1:22 established
+    2026-12-15 10:01:00 - INFO - Starting tunnel SSH: c1f7b88e-4a6c-482a-bc96-189fdf2ab765 -> port 22 (Client: admin@migasfree.org)
     ```
 
 ---
