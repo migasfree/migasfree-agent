@@ -12,7 +12,7 @@ Source1:        migasfree-agent.service
 Source2:        migasfree_agent.tar.gz
 
 BuildArch:      noarch
-Requires:       python3, python3-requests, python3-websockets, migasfree-client
+Requires:       python3 >= 3.6, python3-requests, python3-websockets, migasfree-client
 
 %description
 Agent to facilitate remote access via SSH, VNC, RDP through a WebSocket tunnel.
@@ -31,7 +31,7 @@ mkdir -p $RPM_BUILD_ROOT/lib/systemd/system
 
 install -m 755 %{SOURCE0} $RPM_BUILD_ROOT/usr/bin/migasfree-agent
 tar -xzf %{SOURCE2} -C $RPM_BUILD_ROOT/usr/share/migasfree-agent
-chmod 644 $RPM_BUILD_ROOT/usr/share/migasfree-agent/migasfree_agent/*.py
+chmod 644 $RPM_BUILD_ROOT/usr/share/migasfree-agent/migasfree_agent/*.py $RPM_BUILD_ROOT/usr/share/migasfree-agent/migasfree_agent/py.typed
 install -m 644 %{SOURCE1} $RPM_BUILD_ROOT/lib/systemd/system/migasfree-agent.service
 
 %files

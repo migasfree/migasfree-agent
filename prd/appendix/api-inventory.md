@@ -3,7 +3,7 @@
 > **Type:** API Reference Specs
 > **Last Updated:** 2026-12-15
 
-This reference catalog defines the REST API endpoint and WebSocket JSON messages implemented by `migasfree_agent/agent.py`.
+This reference catalog defines the REST API endpoint and WebSocket JSON messages implemented by the `migasfree_agent` package (`agent.py`, `ssl_config.py`, `tunnels.py`, `executor.py`).
 
 ---
 
@@ -13,7 +13,7 @@ This reference catalog defines the REST API endpoint and WebSocket JSON messages
 
 Called by `_fetch_relay_assignment()` against `{manager_url}/register` to request a Relay server assignment.
 
-* **Security**: TLS/mTLS (`cert=(cert_file, key_file)` when `client_cert_enabled`; `verify=ca_file` when `ca_enabled`, `True` if `verify_hostname=True`, `False` only when both `ca_enabled` and `verify_hostname` are `False`).
+* **Security**: TLS/mTLS (`cert=(cert_file, key_file)` when `client_cert_enabled`; `verify=ca_file` when `ca_enabled`, omitting OS public CAs in `StrictSSLCompatAdapter` when `verify_hostname=False`; `verify=True` only when `verify_hostname=True`). Fails closed when `verify_hostname=False` lacks a valid `ca_file`.
 * **Timeout**: `5` seconds.
 
 #### Request Body

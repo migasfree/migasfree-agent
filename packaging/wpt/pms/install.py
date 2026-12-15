@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from typing import List, Optional
 
 # Windows HKLM App Paths key location
@@ -103,13 +104,18 @@ def create_shim(exe_path: str) -> bool:
         return True
 
     shim_path = os.path.join(wpt_dir, SHIM_NAME)
+    tmp_shim_path = f'{shim_path}.tmp.{os.getpid()}'
     try:
         shim_content = f'@echo off\n"{exe_path}" %*\n'
-        with open(shim_path, 'w', encoding='utf-8') as f:
+        with open(tmp_shim_path, 'w', encoding='utf-8') as f:
             f.write(shim_content)
+        os.replace(tmp_shim_path, shim_path)
         print(f"Successfully created shim '{SHIM_NAME}' at {shim_path}.")
         return True
     except Exception as e:
+        if os.path.exists(tmp_shim_path):
+            with suppress(OSError):
+                os.remove(tmp_shim_path)
         print(f'Warning: Failed to create shim at {shim_path}: {e}', file=sys.stderr)
         return False
 
@@ -133,7 +139,35 @@ def update_pkg_list(target_dir: str) -> None:
 def _get_log_dir() -> str:
     program_data = os.environ.get('PROGRAMDATA', r'C:\ProgramData')
     log_dir = os.path.join(program_data, 'migasfree-agent')
-    os.makedirs(log_dir, exist_ok=True)
+    if os.path.islink(log_dir):
+        raise RuntimeError(f"Refusing symlink/reparse log directory: '{log_dir}'")
+    os.makedirs(log_dir, mode=0o700, exist_ok=True)
+    if os.path.islink(log_dir):
+        raise RuntimeError(f"Refusing symlink/reparse log directory: '{log_dir}'")
+
+    if sys.platform == 'win32':
+        icacls_exe = _find_trusted_tool('icacls.exe')
+        if icacls_exe:
+            try:
+                subprocess.run(
+                    [
+                        icacls_exe,
+                        log_dir,
+                        '/inheritance:r',
+                        '/grant:r',
+                        '*S-1-5-18:(OI)(CI)F',
+                        '*S-1-5-32-544:(OI)(CI)F',
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                )
+            except subprocess.CalledProcessError as e:
+                print(
+                    f"Warning: Failed to tighten ACLs on '{log_dir}': {e.stderr or e}",
+                    file=sys.stderr,
+                )
     return log_dir
 
 
@@ -171,7 +205,10 @@ def configure_service(exe_path: str, install_dir: str) -> bool:
             return False
 
     print('NSSM not found. Creating scheduled task instead...')
-    schtasks_exe = _find_trusted_tool('schtasks.exe') or 'schtasks'
+    schtasks_exe = _find_trusted_tool('schtasks.exe')
+    if not schtasks_exe:
+        print('Error: Could not locate trusted schtasks.exe in Windows system directories.', file=sys.stderr)
+        return False
     try:
         subprocess.run(
             [
@@ -212,13 +249,12 @@ def stop_service() -> None:
         return
 
     nssm_exe = _get_nssm_exe()
+    sc_exe = _find_trusted_tool('sc.exe')
     if nssm_exe:
         subprocess.run([nssm_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        sc_exe = _find_trusted_tool('sc.exe') or 'sc'
+    elif sc_exe:
         subprocess.run([sc_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    sc_exe = _find_trusted_tool('sc.exe')
     if not sc_exe:
         time.sleep(1.0)
         return
@@ -273,14 +309,14 @@ def _relocate_files(wpt_install_dir: str, target_install_dir: str) -> None:
 
 
 def main() -> None:
+    # 1. Paths resolution (validate before stopping running service)
+    wpt_install_dir = os.environ.get('WPT_INSTALL_DIR')
+    if not wpt_install_dir or not os.path.isdir(wpt_install_dir):
+        print(f"Error: WPT_INSTALL_DIR is missing or does not exist: '{wpt_install_dir}'", file=sys.stderr)
+        sys.exit(1)
+
     # Stop the running service (if any) to prevent file locks
     stop_service()
-
-    # 1. Paths resolution
-    wpt_install_dir = os.environ.get('WPT_INSTALL_DIR')
-    if not wpt_install_dir:
-        print('Error: WPT_INSTALL_DIR is not set.', file=sys.stderr)
-        sys.exit(1)
 
     program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
     target_install_dir = os.path.join(program_files, 'migasfree-agent')

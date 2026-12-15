@@ -34,8 +34,10 @@ classifiers = [
 ]
 keywords = ["migasfree", "agent", "tunnel", "ssh", "vnc", "rdp", "websocket", "remote-access"]
 dependencies = [
-    "requests>=2.28.0",
-    "websockets>=10.0",
+    "requests>=2.25.0,<2.28.0;python_version<'3.7'",
+    "requests>=2.28.0;python_version>='3.7'",
+    "websockets>=8.1,<10.0;python_version<'3.7'",
+    "websockets>=10.0;python_version>='3.7'",
     "dataclasses;python_version<'3.7'",
 ]
 
@@ -44,7 +46,7 @@ dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.20.0",
     "pytest-cov>=4.0.0",
-    "ruff>=0.1.0",
+    "ruff>=0.15.9,<0.16.0",
     "mypy>=1.0.0",
     "types-requests>=2.28.0",
     "pre-commit",

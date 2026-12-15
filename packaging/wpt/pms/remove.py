@@ -138,7 +138,7 @@ def _wait_for_service_stop() -> None:
         time.sleep(0.5)
 
 
-def remove_service() -> None:
+def remove_service() -> bool:
     """Stops and removes the NSSM service or scheduled task."""
     nssm_exe = _get_nssm_exe()
     if nssm_exe:
@@ -149,23 +149,27 @@ def remove_service() -> None:
             [nssm_exe, 'remove', SERVICE_NAME, 'confirm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         print('Service removed.')
-    else:
-        print('Attempting to remove scheduled task...')
-        schtasks_exe = _find_trusted_tool('schtasks.exe') or 'schtasks'
-        subprocess.run(
-            [schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        subprocess.run(
-            [schtasks_exe, '/delete', '/tn', SERVICE_NAME, '/f'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
+        return True
+
+    print('Attempting to remove scheduled task...')
+    schtasks_exe = _find_trusted_tool('schtasks.exe')
+    if not schtasks_exe:
+        print('Error: Could not locate trusted schtasks.exe in Windows system directories.', file=sys.stderr)
+        return False
+    subprocess.run([schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        [schtasks_exe, '/delete', '/tn', SERVICE_NAME, '/f'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    return True
 
 
 def main() -> None:
     # 1. Remove Service
-    remove_service()
+    success = remove_service()
 
     # 2. Remove registry keys
-    success = remove_from_registry(EXE_NAME)
+    if not remove_from_registry(EXE_NAME):
+        success = False
 
     # 3. Remove CLI shim
     if not remove_shim():

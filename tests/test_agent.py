@@ -58,7 +58,7 @@ mark_asyncio = pytest.mark.asyncio
 
 class TestPython36Compatibility:
     def test_no_python37_only_calls_in_package(self):
-        """Ensure all modules in migasfree_agent avoid Python 3.7+ APIs (create_task, subprocess text=True)."""
+        """Ensure all modules in migasfree_agent avoid unguarded Python 3.7+ APIs."""
         package_dir = os.path.dirname(agent_mod.__file__)
         for filename in sorted(os.listdir(package_dir)):
             if not filename.endswith('.py'):
@@ -67,15 +67,42 @@ class TestPython36Compatibility:
             with open(filepath, encoding='utf-8') as f:
                 tree = ast.parse(f.read(), filename=filepath)
 
+            asyncio_run_count = 0
             for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    if isinstance(node.func, ast.Attribute) and node.func.attr == 'create_task':
+                if (
+                    isinstance(node, ast.ImportFrom)
+                    and node.module == '__future__'
+                    and any(alias.name == 'annotations' for alias in node.names)
+                ):
+                    pytest.fail(f'{filename}: from __future__ import annotations requires Python 3.7+')
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    attr = node.func.attr
+                    if attr == 'create_task':
                         pytest.fail(f'{filename}: asyncio.create_task is Python 3.7+; use asyncio.ensure_future()')
-                    if isinstance(node.func, ast.Attribute) and node.func.attr == 'run':
+                    if (
+                        attr == 'get_running_loop'
+                        and filename != 'compat.py'
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == 'asyncio'
+                    ):
+                        pytest.fail(f'{filename}: direct asyncio.get_running_loop is Python 3.7+; use compat helper')
+                    if (
+                        attr == 'current_task'
+                        and filename != 'compat.py'
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == 'asyncio'
+                    ):
+                        pytest.fail(f'{filename}: direct asyncio.current_task is Python 3.7+; use compat helper')
+                    if attr == 'run' and isinstance(node.func.value, ast.Name) and node.func.value.id == 'asyncio':
+                        asyncio_run_count += 1
+                        if filename != 'agent.py' or asyncio_run_count > 1:
+                            pytest.fail(f'{filename}: unguarded asyncio.run() is Python 3.7+')
+                    if attr == 'run':
                         for kw in node.keywords:
-                            if kw.arg == 'text':
+                            if kw.arg in ('text', 'capture_output'):
                                 pytest.fail(
-                                    f'{filename}: subprocess.run(..., text=True) is Python 3.7+; use universal_newlines=True'
+                                    f'{filename}: subprocess.run(..., {kw.arg}=...) is Python 3.7+; '
+                                    'use universal_newlines=True / stdout=PIPE'
                                 )
 
     def test_main_entrypoint_is_synchronous(self):
@@ -768,3 +795,107 @@ class TestCLIConfigAndExecutable:
             )
             assert 'ImportError' not in res.stderr
             assert 'ModuleNotFoundError' not in res.stderr
+
+    def test_compat_python36_fallbacks(self):
+        from migasfree_agent import compat
+
+        fake_loop = MagicMock()
+        fake_task = MagicMock()
+
+        class LegacyAsyncio:
+            @staticmethod
+            def get_event_loop():
+                return fake_loop
+
+            class Task:
+                @staticmethod
+                def current_task():
+                    return fake_task
+
+        with patch.object(compat, 'asyncio', LegacyAsyncio):
+            assert compat.get_running_loop() is fake_loop
+            assert compat.current_task() is fake_task
+
+    def test_ssl_min_tls_version_python36_op_no_fallback(self):
+        from migasfree_agent.ssl_config import _apply_min_tls_version
+
+        class LegacySSL:
+            OP_NO_SSLv2 = 0x1
+            OP_NO_SSLv3 = 0x2
+            OP_NO_TLSv1 = 0x4
+            OP_NO_TLSv1_1 = 0x8
+
+        ctx = MagicMock()
+        ctx.options = 0
+        with patch('migasfree_agent.ssl_config.ssl', LegacySSL):
+            _apply_min_tls_version(ctx)
+
+        assert ctx.options == (0x1 | 0x2 | 0x4 | 0x8)
+
+    def test_find_windows_migasfree_exe_winreg_and_untrusted_path(self, tmp_path):
+        exe_path = tmp_path / 'migasfree.exe'
+        exe_path.write_text('stub', encoding='utf-8')
+
+        fake_winreg = MagicMock()
+        fake_winreg.HKEY_LOCAL_MACHINE = object()
+        fake_key = MagicMock()
+        fake_winreg.OpenKey.return_value.__enter__.return_value = fake_key
+        fake_winreg.QueryValueEx.return_value = (str(exe_path), 1)
+
+        with patch.object(sys, 'platform', 'win32'), patch.dict(sys.modules, {'winreg': fake_winreg}):
+            assert find_windows_migasfree_exe() == str(exe_path)
+
+        # Untrusted PATH directory is ignored when registry and Program Files miss
+        fake_winreg.OpenKey.side_effect = FileNotFoundError
+        untrusted = tmp_path / 'Evil'
+        untrusted.mkdir()
+        (untrusted / 'migasfree.exe').write_text('evil', encoding='utf-8')
+        with patch.object(sys, 'platform', 'win32'), patch.dict(sys.modules, {'winreg': fake_winreg}), patch.dict(
+            os.environ,
+            {
+                'PROGRAMFILES': str(tmp_path / 'PF'),
+                'PROGRAMFILES(X86)': '',
+                'SYSTEMROOT': str(tmp_path / 'Win'),
+                'WINDIR': '',
+            },
+            clear=False,
+        ), patch('shutil.which', return_value=str(untrusted / 'migasfree.exe')):
+            assert find_windows_migasfree_exe() is None
+
+    @mark_asyncio
+    async def test_open_tunnel_timeout_and_write_invalid_hex(self, agent):
+        agent.websocket = AsyncMock()
+        with patch('asyncio.open_connection', AsyncMock(side_effect=asyncio.TimeoutError)):
+            await agent._handle_tcp_tunnel('t-to', 'ssh')
+        payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert payload == {'type': 'tunnel_closed', 'tunnel_id': 't-to'}
+
+        # Invalid hex data does not crash writer or close tunnel unexpectedly
+        mock_writer = MagicMock()
+        q: asyncio.Queue = asyncio.Queue(maxsize=2)
+        agent.tcp_tunnels['t-hex'] = TunnelInfo(
+            reader=MagicMock(), writer=mock_writer, service='ssh', port=22, start_time=0.0, write_queue=q
+        )
+        await agent._write_tcp_tunnel('t-hex', 'not-valid-hex!')
+        assert q.empty()
+
+    def test_main_windows_proactor_and_py36_loop(self):
+        fake_loop = MagicMock()
+        fake_loop.run_until_complete = MagicMock()
+        mock_coro = MagicMock()
+
+        with patch.object(sys, 'platform', 'win32'), patch.object(agent_mod.sys, 'version_info', (3, 7, 9)), patch(
+            'asyncio.ProactorEventLoop', return_value=fake_loop, create=True
+        ), patch('asyncio.set_event_loop') as mock_set_loop, patch(
+            'migasfree_agent.agent._async_main', MagicMock(return_value=mock_coro)
+        ):
+            main()
+        mock_set_loop.assert_called_once_with(fake_loop)
+        fake_loop.run_until_complete.assert_called_once_with(mock_coro)
+
+        fake_loop.reset_mock()
+        with patch.object(sys, 'platform', 'linux'), patch.object(agent_mod.sys, 'version_info', (3, 6, 9)), patch(
+            'asyncio.get_event_loop', return_value=fake_loop
+        ), patch('migasfree_agent.agent._async_main', MagicMock(return_value=mock_coro)):
+            main()
+        fake_loop.run_until_complete.assert_called_once_with(mock_coro)

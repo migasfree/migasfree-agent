@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **TLS Hostname Verification (`Verify_Hostname`)**: Reads `verify_hostname` from `migasfree --quiet conf --json` (default `True`), propagating it to both `SSLConfig` and `StrictSSLCompatAdapter`. When `Verify_Hostname=False`, OS public CAs are omitted and trust is pinned strictly to `ca_file`.
 - **Resilience & Backpressure**: Exponential backoff with jitter (`5s`–`60s`), per-tunnel bounded `asyncio.Queue` (`256`) eliminating head-of-line blocking, concurrency caps (`MAX_CONCURRENT_TUNNELS=50`, `MAX_CONCURRENT_COMMANDS=10`), and timeouts for tunnel connects, startup CLI calls, and remote commands.
 - **Module Execution Entrypoint**: Added `migasfree_agent/__main__.py` (`python -m migasfree_agent`) and synchronous `main()` wrapper for `[project.scripts]`.
-- **WPT Packaging Tests**: Added unit test suite (`tests/test_wpt_packaging.py`) covering WPT `install.py`/`remove.py` and expanded agent tests to 47 cases without global `sys.modules` mocks.
+- **WPT Packaging Tests**: Added unit test suite (`tests/test_wpt_packaging.py`) covering WPT `install.py`/`remove.py` and expanded agent tests (`tests/test_agent.py`) without global `sys.modules` mocks.
 
 ### Changed
 

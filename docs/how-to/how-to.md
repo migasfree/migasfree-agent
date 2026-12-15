@@ -88,7 +88,7 @@ Requires `dpkg-deb` and `rpmbuild`.
 
 ```bash
 chmod +x build.sh
-./build.sh 1.2.0  # Optional: specify version
+./build.sh 1.5.0  # Optional: specify version
 ```
 
 The resulting packages will be in the `dist/` directory.
@@ -114,5 +114,5 @@ The resulting WPT package archive will be generated in `packaging\wpt\`.
 | **"Error connecting to local service vnc: ..."** | Local service | Ensure `vnc-server` is running and listening on `127.0.0.1:5900`. |
 | **"Python 3.6 error"** | Dependencies | Ensure `dataclasses` backport is installed. |
 | **"TLS hostname verification failed"** | Internal self-signed cert | Set `Verify_Hostname = False` in `migasfree-client` (`migasfree conf --verify-hostname false`) so the agent pins strictly to `ca_file`. |
-| **"Refusing to execute batch wrapper"** | Windows `migasfree.cmd` | Ensure `migasfree.exe` is installed (`%PROGRAMFILES%\migasfree-client\migasfree.exe` or on `PATH`). |
+| **"Refusing to execute batch wrapper"** | Windows `migasfree.cmd` | Ensure `migasfree.exe` is installed (`%PROGRAMFILES%\migasfree-client\migasfree.exe` or `App Paths`). |
 | **"Command completed with exit code 1: migasfree sync"** | Administrator privileges | Run manual commands from an **Elevated Command Prompt** or deploy as an **NSSM Windows Service**. |

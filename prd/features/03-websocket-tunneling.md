@@ -1,6 +1,6 @@
 # Feature 03: WebSocket Tunneling Protocol
 
-> **Path:** `migasfree_agent/agent.py` (`MultiProtocolAgent._handle_tcp_tunnel`, `_forward_service_to_ws`, `_forward_ws_to_service`, `_write_tcp_tunnel`, `_close_tcp_tunnel`, `_handle_messages`)
+> **Path:** `migasfree_agent/tunnels.py` (`TunnelManager.open_tunnel`, `forward_service_to_ws`, `write_loop`, `write_tunnel`, `close_tunnel`) & `migasfree_agent/agent.py` (`MultiProtocolAgent._handle_messages`, `_cleanup_session_resources`)
 > **Type:** Networking & Stream Encapsulation
 > **Last Updated:** 2026-12-15
 
@@ -38,7 +38,7 @@ graph LR
 | `vnc` | `5900` | Local VNC Server | Desktop screen-sharing |
 | `rdp` | `3389` | Remote Desktop Service | Native Windows desktop sharing |
 
-Non-TCP capabilities (such as remote execution via `execute_command`) do not appear in `DEFAULT_SERVICES`; `_handle_tcp_tunnel` rejects unknown services or ports `<= 0`.
+Non-TCP capabilities (such as remote execution via `execute_command`) do not appear in `DEFAULT_SERVICES`; `TunnelManager.open_tunnel()` rejects unknown services or ports `<= 0`.
 
 ---
 
@@ -103,7 +103,7 @@ Binary TCP chunks (`BUFFER_SIZE = 8192`) are hex-encoded (`data.hex()` / `bytes.
 ## 4. Concurrency, Backpressure & Lifecycle Controls
 
 * **Bounded Concurrency**: `MAX_CONCURRENT_TUNNELS = 50`; `asyncio.open_connection('127.0.0.1', port)` is bounded by `TUNNEL_CONNECT_TIMEOUT = 5.0` seconds.
-* **No Head-of-Line Blocking**: Each tunnel maintains a bounded `asyncio.Queue(maxsize=TUNNEL_WRITE_QUEUE_SIZE)` (`256` chunks) drained asynchronously by `_forward_ws_to_service()`. If a slow local service fills the queue (`asyncio.QueueFull`), the agent closes that tunnel without stalling `_handle_messages()` or other tunnels.
+* **No Head-of-Line Blocking**: Each tunnel maintains a bounded `asyncio.Queue(maxsize=TUNNEL_WRITE_QUEUE_SIZE)` (`256` chunks) drained asynchronously by `TunnelManager.write_loop()`. If a slow local service fills the queue (`asyncio.QueueFull`), the agent closes that tunnel without stalling `_handle_messages()` or other tunnels.
 * **Malformed Frame Isolation**: `_handle_messages()` catches per-message `json.JSONDecodeError` / schema errors and ignores invalid frames without dropping the WebSocket session.
 * **Disconnect Cleanup**: `_cleanup_session_resources()` closes all open `tcp_tunnels` and cancels all background forwarding tasks on WebSocket disconnect.
 * **WebSocket Frame Limit**: `WEBSOCKET_CONFIG['max_size'] = 10**7` (10 MB).

@@ -37,10 +37,15 @@ class MultiProtocolAgent:
 | `connect()` | `None` | Main connection loop with exponential backoff + jitter, WebSocket handshake (`X-Agent-ID`), `_heartbeat_loop()`, `_handle_messages()`, and `_cleanup_session_resources()`. |
 | `close()` | `None` | Closes the persistent `requests.Session`. |
 | `_heartbeat_loop()` | `None` | Sends `register_agent` frames every 60 seconds while `_ws_is_open()` is `True`. |
-| `get_migasfree_executable()` | `str` | Resolves `migasfree` on POSIX or `migasfree.exe` directly on Windows (`PATH`, `App Paths`, `%PROGRAMFILES%\migasfree-client\`, `%PROGRAMFILES(X86)%\migasfree-client\`). |
+
+### Module Entrypoints & Helpers (`config.py`, `agent.py`)
+
+| Symbol | Return Type | Description |
+| :--- | :--- | :--- |
+| `get_migasfree_executable()` | `str` | Resolves `migasfree` on POSIX or trusted `migasfree.exe` on Windows (`App Paths`, `%PROGRAMFILES%\migasfree-client\`, `%PROGRAMFILES(X86)%\migasfree-client\`, trusted `PATH` fallback). |
 | `load_migasfree_config()` | `dict` | Runs `migasfree --quiet conf --json` (`universal_newlines=True`, `timeout=SUBPROCESS_TIMEOUT`). |
 | `load_migasfree_cid()` | `int` | Runs `migasfree --quiet info id` (with `sudo -n` fallback on non-root POSIX). |
-| `main()` | `None` | Synchronous CLI entrypoint (`[project.scripts]`) dispatching `_async_main()` via `asyncio.run()` (Python 3.7+) or `run_until_complete()` (Python 3.6). |
+| `main()` | `None` | Synchronous CLI entrypoint (`[project.scripts]`) configuring `ProactorEventLoop` on Windows `< 3.8` or dispatching `_async_main()` via `asyncio.run()` (Python 3.7+) / `run_until_complete()` (Python 3.6). |
 
 ---
 
@@ -121,7 +126,7 @@ The discovery endpoint that assigns agents to relays (`_fetch_relay_assignment()
 - **Method**: `POST`
 - **Payload**: `{"id": <agent_id>, "name": <hostname>, "services": [...]}`
 - **Response**: `{"relay": "wss://..."}`
-- **Auth / TLS**: Sends `cert=(cert_file, key_file)` when `client_cert_enabled` is `True`; verifies server with `ca_file` when `ca_enabled`, system trust store when `verify_hostname=True`, and `verify=False` only when both `ca_enabled` and `verify_hostname` are `False`.
+- **Auth / TLS**: Sends `cert=(cert_file, key_file)` when `client_cert_enabled` is `True`; verifies server with `ca_file` when `ca_enabled` (omitting OS public CAs in `StrictSSLCompatAdapter` when `verify_hostname=False`), or the OS trust store when `verify_hostname=True`. `SSLConfig` fails closed if `verify_hostname=False` lacks a valid `ca_file`.
 
 ---
 

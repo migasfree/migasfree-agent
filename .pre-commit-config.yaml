@@ -14,7 +14,8 @@ repos:
       # Run mypy locally to leverage installed virtual environment dependencies.
       - id: mypy
         name: mypy
-        entry: .venv/bin/mypy migasfree_agent/
+        entry: >-
+          python3 -c "import os, shutil, subprocess, sys; exe = shutil.which('mypy') or next((p for p in ('.venv/bin/mypy', '.venv/Scripts/mypy.exe') if os.path.isfile(p)), None); sys.exit(subprocess.call([exe, 'migasfree_agent/', 'packaging/wpt/']) if exe else 'mypy not found in PATH or .venv')"
         language: system
         types: [python]
         pass_filenames: false

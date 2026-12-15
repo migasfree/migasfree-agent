@@ -112,10 +112,9 @@ erDiagram
 1. **Configuration Discovery**: `load_migasfree_config()` executes `migasfree --quiet conf --json` (`universal_newlines=True`) to obtain `server`, `api_protocol`, `ca_file`, and `verify_hostname` (matching `Verify_Hostname` in `migasfree-client`, defaulting to `True`). Client `cert.pem` and `key.pem` are resolved from `os.path.dirname(ca_file)`.
 2. **Hostname & CA Verification**:
    - When `verify_hostname=True` (default), `ctx.check_hostname = True` and `ctx.verify_mode = ssl.CERT_REQUIRED`, trusting OS default CAs plus `ca_file` (if present).
-   - When `verify_hostname=False`, `ctx.check_hostname = False` and the agent logs a warning; if `ca_file` is present, OS public CAs are **not** loaded so trust is pinned strictly to `ca_file`.
-   - `ctx.verify_mode = ssl.CERT_NONE` / `verify=False` is used **only** when neither `ca_file` nor `verify_hostname=True` is available.
-3. **Client Certificate Decoupling & Fail-Closed**: Missing client certificates (`cert.pem`/`key.pem`) do not disable server CA verification. If an existing CA or client cert/key file fails to load, `SSLConfig` raises immediately rather than running with a broken context.
-4. **Python 3.13+ Compatibility**: `_disable_strict_x509_flags()` clears `VERIFY_X509_STRICT` and `VERIFY_X509_PARTIAL_CHAIN` in both `SSLConfig` and `StrictSSLCompatAdapter` for legacy internal CAs.
+   - When `verify_hostname=False`, `ctx.check_hostname = False` and the agent logs a warning; a valid `ca_file` is mandatory (fail closed otherwise), and both `SSLConfig` and `StrictSSLCompatAdapter` build contexts via `build_tls_context()` without loading OS public CAs so trust is pinned strictly to `ca_file`.
+3. **Client Certificate Decoupling & Fail-Closed**: Missing client certificates (`cert.pem`/`key.pem` both absent) do not disable server CA verification. If `ca_file` is invalid, `Verify_Hostname=False` has no `ca_file`, or only one of `cert.pem`/`key.pem` exists, `SSLConfig` fails closed immediately.
+4. **Python 3.13+ Compatibility**: `disable_strict_x509_flags()` (`compat.py`) clears `VERIFY_X509_STRICT` and `VERIFY_X509_PARTIAL_CHAIN` inside `build_tls_context()` (`ssl_config.py`) for legacy internal CAs.
 
 ### Command Execution
 
@@ -123,7 +122,7 @@ Remote commands are strictly restricted:
 
 - **Whitelist Enforcement**: `ALLOWED_COMMANDS = ['migasfree']` is the single source of truth.
 - **No-Shell Execution**: Arguments are split with `shlex.split()` and invoked via `asyncio.create_subprocess_exec` (`stdin=DEVNULL`).
-- **Windows Wrapper Defense**: `get_migasfree_executable()` resolves `migasfree.exe` directly (`PATH`, `App Paths`, `%PROGRAMFILES%\migasfree-client\`, `%PROGRAMFILES(X86)%\migasfree-client\`). `_handle_execute_command()` explicitly refuses `.cmd`/`.bat` wrappers so `cmd.exe /c` is never invoked.
+- **Windows Wrapper Defense**: `get_migasfree_executable()` (`config.py`) resolves `migasfree.exe` starting from trusted install locations (`App Paths`, `%PROGRAMFILES%\migasfree-client\`, `%PROGRAMFILES(X86)%\migasfree-client\`) before filtered `PATH` lookup. `CommandExecutor.execute()` (`executor.py`) refuses `.cmd`/`.bat` wrappers so `cmd.exe /c` is never invoked.
 
 ---
 
@@ -154,7 +153,7 @@ stateDiagram-v2
 ### Resource Cleanup & Backpressure
 
 - **Disconnect Teardown**: On WebSocket disconnect, `_cleanup_session_resources()` clears `self.websocket = None`, closes every active tunnel in `self.tcp_tunnels`, cancels pending `self.background_tasks`, and terminates/kills any running `execute_command` subprocesses.
-- **No Head-of-Line Blocking**: Inbound `tunnel_data` is pushed via `put_nowait` onto a bounded per-tunnel `asyncio.Queue` (`TUNNEL_WRITE_QUEUE_SIZE = 256`) drained by `_forward_ws_to_service()`; slow tunnels that overflow the queue are closed cleanly without stalling other tunnels.
+- **No Head-of-Line Blocking**: Inbound `tunnel_data` is pushed via `put_nowait` onto a bounded per-tunnel `asyncio.Queue` (`TUNNEL_WRITE_QUEUE_SIZE = 256`) drained by `TunnelManager.write_loop()` (`tunnels.py`); slow tunnels that overflow the queue are closed cleanly without stalling other tunnels.
 - **Shutdown**: `main()` catches `KeyboardInterrupt` and `_async_main()` closes `agent.session` in a `finally` block.
 
 ### Unregistered Client Behavior

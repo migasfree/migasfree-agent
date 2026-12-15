@@ -1,6 +1,6 @@
 # Feature 01: Mutual TLS (mTLS) & TLS Verification
 
-> **Path:** `migasfree_agent/agent.py` (`SSLConfig`, `StrictSSLCompatAdapter`, `load_migasfree_config()`, `_async_main()`)
+> **Path:** `migasfree_agent/ssl_config.py` (`SSLConfig`, `StrictSSLCompatAdapter`, `build_tls_context()`), `migasfree_agent/compat.py` (`to_bool()`, `disable_strict_x509_flags()`), `migasfree_agent/config.py` (`load_migasfree_config()`), `migasfree_agent/agent.py` (`_async_main()`)
 > **Type:** System Security Requirements
 > **Last Updated:** 2026-12-15
 
@@ -16,7 +16,7 @@ At startup, `load_migasfree_config()` executes `migasfree --quiet conf --json` (
 
 * `server` & `api_protocol`: If `server` lacks a scheme, `{api_protocol}://` (default `https`) is prepended before parsing with `urllib.parse.urlparse`. IPv6 hostnames are bracketed (`[{fqdn}]`) when constructing `manager_url`.
 * `ca_file`: Path to the Migasfree CA certificate. When present, `cert.pem` and `key.pem` are resolved inside `os.path.dirname(ca_file)`.
-* `verify_hostname`: Boolean (parsed via `_to_bool()`, default `True`), matching `Verify_Hostname` in `migasfree-client`.
+* `verify_hostname`: Boolean (parsed via `to_bool()`, default `True`), matching `Verify_Hostname` in `migasfree-client`.
 
 ---
 
@@ -30,20 +30,20 @@ At startup, `load_migasfree_config()` executes `migasfree --quiet conf --json` (
    * For Manager REST calls (`_fetch_relay_assignment`), uses `verify=self.ssl_config.ca_file` if `ca_enabled`, otherwise `verify=True`.
 2. **Trusted Internal Environments (`verify_hostname=False`)**:
    * Logs an explicit MITM warning.
+   * Requires a valid `ca_file` on disk (**fails closed** with `ValueError` if missing).
    * Sets `ctx.check_hostname = False`.
-   * **Does not** load OS public CAs into `SSLContext` when `ca_enabled` is `True`: pins trust strictly to `self.ca_file` (`ctx.verify_mode = ssl.CERT_REQUIRED`).
-   * Falls back to `ssl.CERT_NONE` / `verify=False` **only** when both `ca_enabled` and `verify_hostname` are `False`.
+   * **Does not** load OS public CAs into `SSLContext` (for both WebSocket `SSLConfig` and HTTP `StrictSSLCompatAdapter`): pins trust strictly to `self.ca_file` (`ctx.verify_mode = ssl.CERT_REQUIRED`).
 3. **Client Certificate Authentication (mTLS)**:
    * When both `cert.pem` and `key.pem` exist (`client_cert_enabled=True`), `ctx.load_cert_chain(...)` and `requests` `cert=(cert_file, key_file)` are attached.
-   * If `ca_file` or client certificate/key files exist on disk but are unreadable or malformed, loading **fails closed** (raises the underlying exception instead of continuing with a partial context).
+   * If a non-empty `ca_file` is missing/unreadable, `cert.pem`/`key.pem` are incomplete, or certificates fail to parse, loading **fails closed** immediately.
 
 ---
 
 ## 4. Python 3.13+ Strict X.509 Compatibility & Python 3.6+ TLS Floor
 
-* `_disable_strict_x509_flags(context)` clears `ssl.VERIFY_X509_STRICT` and `ssl.VERIFY_X509_PARTIAL_CHAIN` when present (Python 3.13+) so internal/legacy CAs lacking modern RFC 5280 Key Usage extensions validate cleanly.
-* `StrictSSLCompatAdapter(requests.adapters.HTTPAdapter)` accepts `verify_hostname`, applies `_disable_strict_x509_flags`, disables `context.check_hostname` when `verify_hostname=False`, and is mounted on `https://`.
-* `SSLConfig._create_context()` enforces TLS 1.2+ using `ssl.TLSVersion.TLSv1_2` on Python 3.7+ or `ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3 | ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1` on Python 3.6.
+* `disable_strict_x509_flags(context)` (`compat.py`) clears `ssl.VERIFY_X509_STRICT` and `ssl.VERIFY_X509_PARTIAL_CHAIN` when present (Python 3.13+) so internal/legacy CAs lacking modern RFC 5280 Key Usage extensions validate cleanly.
+* `StrictSSLCompatAdapter(requests.adapters.HTTPAdapter)` delegates `SSLContext` construction to `build_tls_context()`, ensuring identical pinning, X.509 flags, and TLS 1.2+ floor on `https://`.
+* `build_tls_context()` enforces TLS 1.2+ using `ssl.TLSVersion.TLSv1_2` on Python 3.7+ or `ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3 | ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1` on Python 3.6.
 
 ---
 

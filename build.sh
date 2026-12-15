@@ -1,5 +1,6 @@
 #!/bin/bash
 set -e
+umask 022
 
 PROJECT_ROOT=$(pwd)
 RAW_VERSION=${1:-$(grep -m 1 "^version[[:space:]]*=[[:space:]]*" pyproject.toml | sed 's/version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/')}
@@ -37,11 +38,11 @@ echo "--- Building DEB Package ---"
 DEB_STAGE="$TMP_ROOT/deb"
 cp -a "$DEB_DIR" "$DEB_STAGE"
 sed -i "s/^Version: .*/Version: $VERSION/" "$DEB_STAGE/DEBIAN/control"
-chmod 755 "$DEB_STAGE/DEBIAN/postinst" "$DEB_STAGE/DEBIAN/prerm"
-mkdir -p "$DEB_STAGE/usr/bin" "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent"
+chmod 755 "$DEB_STAGE/DEBIAN/postinst" "$DEB_STAGE/DEBIAN/prerm" "$DEB_STAGE/DEBIAN/postrm"
+mkdir -m 755 -p "$DEB_STAGE/usr" "$DEB_STAGE/usr/bin" "$DEB_STAGE/usr/share" "$DEB_STAGE/usr/share/migasfree-agent" "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent"
 cp "$LAUNCHER_SCRIPT" "$DEB_STAGE/usr/bin/migasfree-agent"
-cp migasfree_agent/*.py "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent/"
-chmod 644 "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent/"*.py
+cp migasfree_agent/*.py migasfree_agent/py.typed "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent/"
+chmod 644 "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent/"*.py "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent/py.typed"
 dpkg-deb --root-owner-group --build "$DEB_STAGE" "$DIST_DIR"
 
 # --- BUILD RPM (in clean staging directory) ---
