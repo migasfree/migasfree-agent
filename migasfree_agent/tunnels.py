@@ -5,7 +5,6 @@ import logging
 import socket
 import time
 from contextlib import suppress
-from dataclasses import dataclass
 from typing import Any, Callable, Coroutine, Dict, List, Optional
 
 from .compat import current_task
@@ -29,19 +28,49 @@ SendJsonFn = Callable[[dict], Coroutine[Any, Any, bool]]
 TrackTaskFn = Callable[[Any], asyncio.Task]
 
 
-@dataclass
 class TunnelInfo:
     """Stores information about an active tunnel."""
 
-    reader: asyncio.StreamReader
-    writer: asyncio.StreamWriter
-    service: str
-    port: int
-    start_time: float
-    client_cn: Optional[str] = None
-    write_queue: Optional[asyncio.Queue] = None
-    writer_task: Optional[asyncio.Task] = None
-    queued_bytes: int = 0
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        service: str,
+        port: int,
+        start_time: float,
+        client_cn: Optional[str] = None,
+        write_queue: Optional[asyncio.Queue] = None,
+        writer_task: Optional[asyncio.Task] = None,
+        queued_bytes: int = 0,
+    ) -> None:
+        self.reader = reader
+        self.writer = writer
+        self.service = service
+        self.port = port
+        self.start_time = start_time
+        self.client_cn = client_cn
+        self.write_queue = write_queue
+        self.writer_task = writer_task
+        self.queued_bytes = queued_bytes
+
+    def __repr__(self) -> str:
+        return (
+            f'TunnelInfo(service={self.service!r}, port={self.port!r}, '
+            f'client_cn={self.client_cn!r}, queued_bytes={self.queued_bytes!r})'
+        )
+
+
+async def _close_stream_writer(writer: asyncio.StreamWriter, timeout: float = TUNNEL_CLOSE_TIMEOUT) -> None:
+    """Closes a StreamWriter safely without swallowing asyncio.CancelledError on Python 3.7."""
+    try:
+        writer.close()
+        # wait_closed() is only supported in Python 3.7+
+        if hasattr(writer, 'wait_closed'):
+            await asyncio.wait_for(writer.wait_closed(), timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
 
 
 def is_port_open(port: int) -> bool:
@@ -63,10 +92,7 @@ async def is_port_open_async(port: int) -> bool:
             asyncio.open_connection('127.0.0.1', port),
             timeout=PORT_CHECK_TIMEOUT,
         )
-        with suppress(Exception):
-            writer.close()
-            if hasattr(writer, 'wait_closed'):
-                await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+        await _close_stream_writer(writer, timeout=0.5)
         return True
     except asyncio.CancelledError:
         raise
@@ -178,10 +204,7 @@ class TunnelManager:
                 await self.close_tunnel(tunnel_id)
             else:
                 if opened_writer is not None:
-                    with suppress(Exception):
-                        opened_writer.close()
-                        if hasattr(opened_writer, 'wait_closed'):
-                            await asyncio.wait_for(opened_writer.wait_closed(), timeout=TUNNEL_CLOSE_TIMEOUT)
+                    await _close_stream_writer(opened_writer)
                 await self.notify_closed(tunnel_id)
 
     async def forward_ws_to_service(
@@ -282,11 +305,7 @@ class TunnelManager:
                     tunnel.write_queue.put_nowait(None)
             tunnel.writer_task.cancel()
 
-        with suppress(Exception):
-            tunnel.writer.close()
-            # wait_closed() is only supported in Python 3.7+
-            if hasattr(tunnel.writer, 'wait_closed'):
-                await asyncio.wait_for(tunnel.writer.wait_closed(), timeout=TUNNEL_CLOSE_TIMEOUT)
+        await _close_stream_writer(tunnel.writer)
 
         duration_str = format_duration(time.monotonic() - tunnel.start_time)
         client_str = f' (Client: {tunnel.client_cn})' if tunnel.client_cn else ''

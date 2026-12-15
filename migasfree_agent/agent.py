@@ -203,7 +203,7 @@ class MultiProtocolAgent:
             logger.info(f'Agent registered: {self.agent_id}')
 
     def _ws_is_open(self) -> bool:
-        """Checks if the WebSocket connection is open (compatible with websockets v10-v14+)."""
+        """Checks if the WebSocket connection is open (compatible with websockets v8.1-v14+)."""
         ws = self.websocket
         if ws is None:
             return False
@@ -259,8 +259,11 @@ class MultiProtocolAgent:
         """Closes active tunnels and cancels background tasks on WebSocket disconnect."""
         self.websocket = None
 
-        for tunnel_id in list(self.tcp_tunnels.keys()):
-            await self._close_tcp_tunnel(tunnel_id)
+        if self.tcp_tunnels:
+            await asyncio.gather(
+                *(self._close_tcp_tunnel(tid) for tid in list(self.tcp_tunnels.keys())),
+                return_exceptions=True,
+            )
 
         pending = [task for task in list(self.background_tasks) if not task.done()]
         for task in pending:
@@ -305,7 +308,8 @@ class MultiProtocolAgent:
                             if isinstance(exec_id, str) and exec_id:
                                 await self._send_exec_error(exec_id, 'Too many concurrent commands running')
                             continue
-                        self._track_task(self._executor.execute(message, slot_reserved=True))
+                        task = self._track_task(self._executor.execute(message, slot_reserved=True))
+                        task.add_done_callback(lambda _t: self._executor.release_slot())
                     else:
                         await handler(message)
         except asyncio.CancelledError:
@@ -374,11 +378,13 @@ class MultiProtocolAgent:
                 kwargs['verify'] = self.ssl_config.ca_file
             else:
                 kwargs['verify'] = True
-            return self.session.post(f'{self.manager_url}/register', **kwargs)
+            return self.session.post(f'{self.manager_url}/register', allow_redirects=False, **kwargs)
 
         try:
             loop = get_running_loop()
             resp = await loop.run_in_executor(None, do_request)
+            if isinstance(resp.status_code, int) and 300 <= resp.status_code < 400:
+                raise ValueError(f'Manager redirect refused ({resp.status_code})')
             resp.raise_for_status()
             payload = resp.json()
             if not isinstance(payload, dict):
@@ -402,7 +408,7 @@ class MultiProtocolAgent:
         """Builds WebSocket connection kwargs."""
         kwargs: Dict[str, Any] = dict(WEBSOCKET_CONFIG)
 
-        if self.server_url and self.server_url.startswith('wss://'):
+        if self.server_url and urlparse(self.server_url).scheme == 'wss':
             kwargs['ssl'] = self.ssl_config.context
 
         return kwargs
@@ -484,8 +490,9 @@ async def _async_main() -> None:
     parsed = urlparse(server)
     fqdn = parsed.hostname or 'localhost'
     port = parsed.port
-    protocol = parsed.scheme or api_protocol
-
+    protocol = (parsed.scheme or api_protocol).lower()
+    if protocol not in ('http', 'https'):
+        raise ValueError(f'Unsupported Manager URL scheme: {protocol}')
     if protocol == 'http':
         logger.warning('Manager URL uses unencrypted http:// scheme.')
 

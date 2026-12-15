@@ -139,8 +139,9 @@ def _wait_for_service_stop() -> None:
 
 
 def remove_service() -> bool:
-    """Stops and removes the NSSM service or scheduled task."""
+    """Stops and removes any NSSM/Windows service or scheduled task."""
     nssm_exe = _get_nssm_exe()
+    schtasks_exe = _find_trusted_tool('schtasks.exe')
     if nssm_exe:
         print('Using NSSM to remove the service...')
         subprocess.run([nssm_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -148,18 +149,32 @@ def remove_service() -> bool:
         subprocess.run(
             [nssm_exe, 'remove', SERVICE_NAME, 'confirm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
+        if schtasks_exe:
+            end_res = subprocess.run(
+                [schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            subprocess.run(
+                [schtasks_exe, '/delete', '/tn', SERVICE_NAME, '/f'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if end_res.returncode == 0:
+                time.sleep(0.5)
         print('Service removed.')
         return True
 
     print('Attempting to remove scheduled task...')
-    schtasks_exe = _find_trusted_tool('schtasks.exe')
     if not schtasks_exe:
         print('Error: Could not locate trusted schtasks.exe in Windows system directories.', file=sys.stderr)
         return False
-    subprocess.run([schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end_res = subprocess.run(
+        [schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
     subprocess.run(
         [schtasks_exe, '/delete', '/tn', SERVICE_NAME, '/f'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
+    if end_res.returncode == 0:
+        time.sleep(0.5)
     return True
 
 

@@ -1,6 +1,7 @@
 """Whitelisted asynchronous remote command execution."""
 
 import asyncio
+import codecs
 import logging
 import os
 import shlex
@@ -64,12 +65,12 @@ class CommandExecutor:
         """Terminates or kills a running subprocess cleanly."""
         if process is None or process.returncode is not None:
             return
-        with suppress(ProcessLookupError):
+        with suppress(ProcessLookupError, PermissionError):
             process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=3.0)
             except asyncio.TimeoutError:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, PermissionError):
                     process.kill()
                     await process.wait()
 
@@ -114,69 +115,82 @@ class CommandExecutor:
                 return
 
             # Dynamically resolve 'migasfree' to direct binary (never a .cmd/.bat shim)
-            if base_command == 'migasfree':
-                resolved_exec = self._resolve_executable()
-                if resolved_exec.lower().endswith(('.cmd', '.bat')):
-                    error_msg = f'Refusing to execute batch wrapper "{resolved_exec}"; migasfree.exe is required.'
-                    logger.error(error_msg)
-                    await self.send_exec_error(exec_id, error_msg)
-                    return
-                command_parts[0] = resolved_exec
-
-            logger.info(f'Executing command from {client_cn}: {" ".join(command_parts)}')
-
-            # Inherit current environment (minus loader/import injection vars), then force defaults
-            env = {
-                **{k: v for k, v in os.environ.items() if isinstance(v, str) and k.upper() not in _LOADER_ENV_VARS},
-                'TERM': 'xterm-256color',
-                'FORCE_COLOR': '1',
-                'CLICOLOR_FORCE': '1',
-                'PYTHONUNBUFFERED': '1',
-            }
-
-            process = await asyncio.create_subprocess_exec(
-                *command_parts,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-
-            async def stream_output(stream: asyncio.StreamReader, stream_type: str) -> None:
-                try:
-                    while True:
-                        chunk = await stream.read(STREAM_READ_SIZE)
-                        if not chunk:
-                            break
-                        sent = await self._send_ws_json(
-                            {
-                                'type': 'exec_output',
-                                'exec_id': exec_id,
-                                'stream': stream_type,
-                                'data': chunk.decode('utf-8', errors='replace'),
-                            }
-                        )
-                        if not sent:
-                            break
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.error(f'Error streaming {stream_type}: {e}')
-
-            async def run_and_stream() -> int:
-                assert process is not None
-                stdout_stream = process.stdout
-                stderr_stream = process.stderr
-                tasks = []
-                if stdout_stream is not None:
-                    tasks.append(stream_output(stdout_stream, 'stdout'))
-                if stderr_stream is not None:
-                    tasks.append(stream_output(stderr_stream, 'stderr'))
-                if tasks:
-                    await asyncio.gather(*tasks)
-                return int(await process.wait())
-
             try:
+                if base_command == 'migasfree':
+                    resolved_exec = self._resolve_executable()
+                    if resolved_exec.lower().endswith(('.cmd', '.bat')):
+                        error_msg = f'Refusing to execute batch wrapper "{resolved_exec}"; migasfree.exe is required.'
+                        logger.error(error_msg)
+                        await self.send_exec_error(exec_id, error_msg)
+                        return
+                    command_parts[0] = resolved_exec
+
+                logger.info(f'Executing command from {client_cn}: {" ".join(command_parts)}')
+
+                # Inherit current environment (minus loader/import injection vars), then force defaults
+                env = {
+                    **{k: v for k, v in os.environ.items() if isinstance(v, str) and k.upper() not in _LOADER_ENV_VARS},
+                    'TERM': 'xterm-256color',
+                    'FORCE_COLOR': '1',
+                    'CLICOLOR_FORCE': '1',
+                    'PYTHONUNBUFFERED': '1',
+                }
+
+                process = await asyncio.create_subprocess_exec(
+                    *command_parts,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+
+                async def stream_output(stream: asyncio.StreamReader, stream_type: str) -> None:
+                    decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+                    try:
+                        while True:
+                            chunk = await stream.read(STREAM_READ_SIZE)
+                            if not chunk:
+                                tail = decoder.decode(b'', final=True)
+                                if tail:
+                                    await self._send_ws_json(
+                                        {
+                                            'type': 'exec_output',
+                                            'exec_id': exec_id,
+                                            'stream': stream_type,
+                                            'data': tail,
+                                        }
+                                    )
+                                break
+                            text = decoder.decode(chunk, final=False)
+                            if text:
+                                sent = await self._send_ws_json(
+                                    {
+                                        'type': 'exec_output',
+                                        'exec_id': exec_id,
+                                        'stream': stream_type,
+                                        'data': text,
+                                    }
+                                )
+                                if not sent:
+                                    break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.error(f'Error streaming {stream_type}: {e}')
+
+                async def run_and_stream() -> int:
+                    assert process is not None
+                    stdout_stream = process.stdout
+                    stderr_stream = process.stderr
+                    tasks = []
+                    if stdout_stream is not None:
+                        tasks.append(stream_output(stdout_stream, 'stdout'))
+                    if stderr_stream is not None:
+                        tasks.append(stream_output(stderr_stream, 'stderr'))
+                    if tasks:
+                        await asyncio.gather(*tasks)
+                    return int(await process.wait())
+
                 exit_code = await asyncio.wait_for(run_and_stream(), timeout=COMMAND_EXEC_TIMEOUT)
                 await self._send_ws_json(
                     {
@@ -198,4 +212,5 @@ class CommandExecutor:
                 await self.terminate_process(process)
                 await self.send_exec_error(exec_id, str(e))
         finally:
-            self.release_slot()
+            if not slot_reserved:
+                self.release_slot()

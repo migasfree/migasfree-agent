@@ -1,9 +1,12 @@
 #!/bin/sh
 set -e
 
-if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
-    systemctl stop migasfree-agent >/dev/null 2>&1 || true
-    systemctl disable migasfree-agent >/dev/null 2>&1 || true
+if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl stop migasfree-agent >/dev/null 2>&1 || true
+        systemctl disable migasfree-agent >/dev/null 2>&1 || true
+    fi
+    rm -rf /usr/share/migasfree-agent/migasfree_agent/__pycache__
 fi
 
 exit 0

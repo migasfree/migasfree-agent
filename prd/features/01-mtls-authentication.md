@@ -33,9 +33,10 @@ At startup, `load_migasfree_config()` executes `migasfree --quiet conf --json` (
    * Requires a valid `ca_file` on disk (**fails closed** with `ValueError` if missing).
    * Sets `ctx.check_hostname = False`.
    * **Does not** load OS public CAs into `SSLContext` (for both WebSocket `SSLConfig` and HTTP `StrictSSLCompatAdapter`): pins trust strictly to `self.ca_file` (`ctx.verify_mode = ssl.CERT_REQUIRED`).
-3. **Client Certificate Authentication (mTLS)**:
+3. **Client Certificate Authentication (mTLS) & Fail-Closed Boundaries**:
    * When both `cert.pem` and `key.pem` exist (`client_cert_enabled=True`), `ctx.load_cert_chain(...)` and `requests` `cert=(cert_file, key_file)` are attached.
-   * If a non-empty `ca_file` is missing/unreadable, `cert.pem`/`key.pem` are incomplete, or certificates fail to parse, loading **fails closed** immediately.
+   * When `verify_hostname=True` and a configured `ca_file` does not exist on disk (`ca_enabled=False`), `SSLConfig` falls back to OS default CA certificates (`ssl.CERT_REQUIRED`).
+   * If `verify_hostname=False` lacks a valid `ca_file`, if `cert.pem`/`key.pem` are incomplete, or if an existing CA/client cert/key file fails to parse, loading **fails closed** immediately.
 
 ---
 

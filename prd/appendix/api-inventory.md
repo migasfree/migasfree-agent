@@ -13,7 +13,7 @@ This reference catalog defines the REST API endpoint and WebSocket JSON messages
 
 Called by `_fetch_relay_assignment()` against `{manager_url}/register` to request a Relay server assignment.
 
-* **Security**: TLS/mTLS (`cert=(cert_file, key_file)` when `client_cert_enabled`; `verify=ca_file` when `ca_enabled`, omitting OS public CAs in `StrictSSLCompatAdapter` when `verify_hostname=False`; `verify=True` only when `verify_hostname=True`). Fails closed when `verify_hostname=False` lacks a valid `ca_file`.
+* **Security**: TLS/mTLS (`cert=(cert_file, key_file)` when `client_cert_enabled`; `verify=ca_file` when `ca_enabled`, omitting OS public CAs in `StrictSSLCompatAdapter` when `verify_hostname=False`; `verify=True` with OS trust fallback when `verify_hostname=True`). Fails closed on HTTP redirects (`allow_redirects=False`) or when `verify_hostname=False` lacks a valid `ca_file`.
 * **Timeout**: `5` seconds.
 
 #### Request Body

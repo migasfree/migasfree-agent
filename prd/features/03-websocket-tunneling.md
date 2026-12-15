@@ -1,6 +1,6 @@
 # Feature 03: WebSocket Tunneling Protocol
 
-> **Path:** `migasfree_agent/tunnels.py` (`TunnelManager.open_tunnel`, `forward_service_to_ws`, `write_loop`, `write_tunnel`, `close_tunnel`) & `migasfree_agent/agent.py` (`MultiProtocolAgent._handle_messages`, `_cleanup_session_resources`)
+> **Path:** `migasfree_agent/tunnels.py` (`TunnelManager.open_tunnel`, `forward_service_to_ws`, `forward_ws_to_service`, `write_tunnel`, `close_tunnel`) & `migasfree_agent/agent.py` (`MultiProtocolAgent._handle_messages`, `_cleanup_session_resources`)
 > **Type:** Networking & Stream Encapsulation
 > **Last Updated:** 2026-12-15
 
@@ -103,7 +103,7 @@ Binary TCP chunks (`BUFFER_SIZE = 8192`) are hex-encoded (`data.hex()` / `bytes.
 ## 4. Concurrency, Backpressure & Lifecycle Controls
 
 * **Bounded Concurrency**: `MAX_CONCURRENT_TUNNELS = 50`; `asyncio.open_connection('127.0.0.1', port)` is bounded by `TUNNEL_CONNECT_TIMEOUT = 5.0` seconds.
-* **No Head-of-Line Blocking**: Each tunnel maintains a bounded `asyncio.Queue(maxsize=TUNNEL_WRITE_QUEUE_SIZE)` (`256` chunks) drained asynchronously by `TunnelManager.write_loop()`. If a slow local service fills the queue (`asyncio.QueueFull`), the agent closes that tunnel without stalling `_handle_messages()` or other tunnels.
+* **No Head-of-Line Blocking**: Each tunnel maintains a bounded `asyncio.Queue(maxsize=TUNNEL_WRITE_QUEUE_SIZE)` (`256` chunks) and byte limit (`TUNNEL_WRITE_QUEUE_MAX_BYTES = 4 MiB`) drained asynchronously by `TunnelManager.forward_ws_to_service()`. If a slow local service overflows either limit, the agent closes that tunnel without stalling `_handle_messages()` or other tunnels.
 * **Malformed Frame Isolation**: `_handle_messages()` catches per-message `json.JSONDecodeError` / schema errors and ignores invalid frames without dropping the WebSocket session.
 * **Disconnect Cleanup**: `_cleanup_session_resources()` closes all open `tcp_tunnels` and cancels all background forwarding tasks on WebSocket disconnect.
 * **WebSocket Frame Limit**: `WEBSOCKET_CONFIG['max_size'] = 10**7` (10 MB).

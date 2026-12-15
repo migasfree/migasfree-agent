@@ -98,7 +98,7 @@ We follow [PEP 8](https://www.python.org/dev/peps/pep-0008/) with these preferen
   - Use `asyncio.ensure_future()` instead of `asyncio.create_task()`.
   - Use `subprocess.run(..., universal_newlines=True)` instead of `text=True`.
   - Provide an `asyncio.get_event_loop().run_until_complete()` fallback for `asyncio.run()`.
-  - Rely on the `dataclasses` backport (`dataclasses;python_version<'3.7'`).
+  - Avoid `@dataclass` (stdlib only since Python 3.7) so runtime requires no `dataclasses` backport on legacy RPM/Python 3.6 hosts.
 - **Max line length**: 120 characters.
 - **Quotes**: Single quotes preferred.
 - **Async**: Use `async/await` syntax; handle `asyncio.CancelledError`.

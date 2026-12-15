@@ -43,8 +43,10 @@ def find_windows_migasfree_exe() -> Optional[str]:
             app_paths_key = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\migasfree.exe'
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, app_paths_key) as key:
                 value, _ = winreg.QueryValueEx(key, '')
-                if isinstance(value, str) and os.path.isfile(value):
-                    return value
+                if isinstance(value, str):
+                    candidate_reg = os.path.expandvars(value.strip().strip('"'))
+                    if candidate_reg and os.path.isfile(candidate_reg):
+                        return candidate_reg
 
     for env_key in ('PROGRAMFILES', 'PROGRAMFILES(X86)'):
         base_dir = os.environ.get(env_key)
@@ -53,8 +55,9 @@ def find_windows_migasfree_exe() -> Optional[str]:
             if os.path.isfile(candidate):
                 return candidate
 
+    roots = _trusted_system_roots()
     exe_in_path = shutil.which('migasfree.exe')
-    if exe_in_path and (not _trusted_system_roots() or _is_under_trusted_root(exe_in_path)):
+    if exe_in_path and roots and _is_under_trusted_root(exe_in_path):
         return exe_in_path
 
     return None
@@ -72,10 +75,7 @@ def get_migasfree_executable() -> str:
     if exe_path:
         return exe_path
 
-    fallback = shutil.which('migasfree')
-    if fallback and not fallback.lower().endswith(('.cmd', '.bat')):
-        return fallback
-    return 'migasfree'
+    raise FileNotFoundError('Trusted migasfree.exe executable not found on Windows.')
 
 
 def load_migasfree_config() -> dict:

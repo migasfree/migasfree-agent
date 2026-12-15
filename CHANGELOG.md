@@ -23,13 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Security Hardening**: Decoupled server CA verification from client certificates, failed closed on unreadable/corrupt CA or certificate files, rejected `.cmd`/`.bat` wrappers during remote command execution on Windows, and fixed `os.environ` override ordering.
-- **Python 3.6+ Compatibility**: Replaced `asyncio.create_task()` and `subprocess.run(..., text=True)` with `asyncio.ensure_future()` and `universal_newlines=True`, adding an AST compatibility test across all package modules.
-- **Lifecycle & Protocol Edge Cases**: Cleaned up open tunnels, background tasks, and subprocesses on WebSocket disconnect; prevented zero-delay reconnect spin loops, malformed-JSON session drops, duplicate `tunnel_id` collisions, and `sudo` password-prompt hangs (`sudo -n`).
-- **WPT Installer Safety**: Removed `shell=True` and `PATH`-first binary lookups in WPT `install.py`/`remove.py`, moved NSSM logs to `%PROGRAMDATA%\migasfree-agent`, and added atomic file relocation with rollback.
+- **Python 3.6+ Compatibility**: Replaced `asyncio.create_task()`, `subprocess.run(..., text=True)`, and external `dataclasses` dependency with `asyncio.ensure_future()`, `universal_newlines=True`, and stdlib-only data classes across all modules (verified by AST tests).
+- **Lifecycle & Protocol Edge Cases**: Cleaned up open tunnels, background tasks, and subprocesses on WebSocket disconnect; used incremental UTF-8 decoding across chunked subprocess streams, prevented pre-start command slot leaks, prevented zero-delay reconnect spin loops, malformed-JSON session drops, duplicate `tunnel_id` collisions, and `sudo` password-prompt hangs (`sudo -n`).
+- **WPT Installer Safety**: Removed `shell=True` and `PATH`-first binary lookups in WPT `install.py`/`remove.py`, placed NSSM logs inside `%PROGRAMFILES%\migasfree-agent\logs` with symlink checks and strict ACLs, stopped scheduled tasks on upgrade/removal, and added atomic file relocation with rollback.
 
 ### Removed
 
-- Legacy Windows ZIP/batch installer (`build.bat`, `packaging/windows/install.bat`, `packaging/windows/uninstall.bat`) and the `build-windows` CI job in favor of `build-wpt.yml`.
+- Legacy Windows ZIP/batch installer (`build.bat`, `packaging/windows/install.bat`, `packaging/windows/uninstall.bat`) and the `build-windows` CI job in favor of the unified `build-wpt` job in `.github/workflows/build.yml`.
 
 ## [1.4.1] - 2026-08-10
 

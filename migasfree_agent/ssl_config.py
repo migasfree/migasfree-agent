@@ -3,7 +3,6 @@
 import logging
 import os
 import ssl
-from dataclasses import dataclass, field  # stdlib 3.7+; backport: pip install dataclasses
 from typing import Any, Optional
 
 import requests.adapters
@@ -93,21 +92,22 @@ class StrictSSLCompatAdapter(requests.adapters.HTTPAdapter):
         return super().proxy_manager_for(proxy, **kwargs)
 
 
-@dataclass
 class SSLConfig:
     """SSL/mTLS configuration with configurable hostname verification and CA/cert decoupling."""
 
-    fqdn: str
-    key_file: str
-    cert_file: str
-    ca_file: str
-    verify_hostname: bool = True
-    ca_enabled: bool = field(init=False)
-    client_cert_enabled: bool = field(init=False)
-    mtls_enabled: bool = field(init=False)
-    context: ssl.SSLContext = field(init=False)
-
-    def __post_init__(self) -> None:
+    def __init__(
+        self,
+        fqdn: str,
+        key_file: str,
+        cert_file: str,
+        ca_file: str,
+        verify_hostname: bool = True,
+    ) -> None:
+        self.fqdn = fqdn
+        self.key_file = key_file
+        self.cert_file = cert_file
+        self.ca_file = ca_file
+        self.verify_hostname = verify_hostname
         self.ca_enabled = bool(self.ca_file and os.path.isfile(self.ca_file))
         has_cert = bool(self.cert_file and os.path.isfile(self.cert_file))
         has_key = bool(self.key_file and os.path.isfile(self.key_file))
@@ -119,6 +119,12 @@ class SSLConfig:
         # mTLS requires both server CA and client cert/key files on disk
         self.mtls_enabled = self.ca_enabled and self.client_cert_enabled
         self.context = self._create_context()
+
+    def __repr__(self) -> str:
+        return (
+            f'SSLConfig(fqdn={self.fqdn!r}, verify_hostname={self.verify_hostname!r}, '
+            f'ca_enabled={self.ca_enabled!r}, mtls_enabled={self.mtls_enabled!r})'
+        )
 
     def _create_context(self) -> ssl.SSLContext:
         """Creates SSL context with safe defaults and explicit Verify_Hostname support."""

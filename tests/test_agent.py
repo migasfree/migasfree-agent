@@ -579,6 +579,17 @@ class TestSSLConfig:
         mock_ctx.load_default_certs.assert_not_called()
         mock_ctx.load_verify_locations.assert_called_with(cafile=str(ca_path))
 
+    def test_strict_ssl_compat_adapter_real_ssl_context(self):
+        adapter = StrictSSLCompatAdapter(verify_hostname=True)
+        adapter.init_poolmanager(1, 1)
+        real_ctx = adapter.poolmanager.connection_pool_kw['ssl_context']
+        assert isinstance(real_ctx, ssl.SSLContext)
+        assert real_ctx.check_hostname is True
+        assert real_ctx.verify_mode == ssl.CERT_REQUIRED
+        prep = requests.Request('GET', 'https://migasfree.example.org').prepare()
+        _, pool_kwargs = adapter.build_connection_pool_key_attributes(prep, verify=True)
+        assert 'ssl_context' not in pool_kwargs
+
     def test_verify_hostname_false_without_ca_fails_closed(self):
         with patch('os.path.isfile', return_value=False), pytest.raises(ValueError):
             SSLConfig(fqdn='srv', ca_file='/missing/ca.pem', cert_file='', key_file='', verify_hostname=False)
@@ -589,14 +600,23 @@ class TestSSLConfig:
 
 
 class TestCLIConfigAndExecutable:
-    def test_get_migasfree_executable_windows_prefers_exe(self):
-        with patch.object(sys, 'platform', 'win32'), patch(
-            'shutil.which',
-            side_effect=lambda name: (
-                r'C:\Program Files\migasfree-client\migasfree.exe' if name == 'migasfree.exe' else None
-            ),
+    def test_get_migasfree_executable_windows_prefers_exe(self, tmp_path):
+        pf_root = tmp_path / 'Program Files'
+        trusted_exe = pf_root / 'migasfree-client' / 'migasfree.exe'
+        with patch.object(sys, 'platform', 'win32'), patch.dict(
+            os.environ, {'PROGRAMFILES': str(pf_root)}, clear=False
+        ), patch('shutil.which', side_effect=lambda name: str(trusted_exe) if name == 'migasfree.exe' else None):
+            assert get_migasfree_executable() == str(trusted_exe)
+
+        # Fails closed on Windows when no trusted migasfree.exe is resolvable
+        with patch.object(sys, 'platform', 'win32'), patch.dict(
+            os.environ,
+            {'PROGRAMFILES': str(pf_root), 'PROGRAMFILES(X86)': '', 'SYSTEMROOT': '', 'WINDIR': ''},
+            clear=False,
+        ), patch('shutil.which', return_value=str(tmp_path / 'attacker' / 'migasfree.exe')), pytest.raises(
+            FileNotFoundError
         ):
-            assert get_migasfree_executable().endswith('migasfree.exe')
+            get_migasfree_executable()
 
     def test_load_migasfree_config_and_cid(self):
         mock_res = MagicMock(stdout='{"server": "srv", "verify_hostname": false}')
@@ -946,3 +966,110 @@ class TestCLIConfigAndExecutable:
         )
         await agent._write_tcp_tunnel('big', b'hello'.hex())
         assert 'big' not in agent.tcp_tunnels
+
+    @mark_asyncio
+    async def test_execute_command_subprocess_oserror_sends_exec_error_and_releases_slot(self, agent):
+        agent.websocket = AsyncMock()
+        with patch('migasfree_agent.agent.get_migasfree_executable', return_value='/no/such/migasfree'), patch(
+            'asyncio.create_subprocess_exec', side_effect=FileNotFoundError('no such file')
+        ):
+            await agent._handle_execute_command(
+                {'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 'e-oserr'}
+            )
+        assert agent._active_commands == 0
+        payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert payload['type'] == 'exec_error'
+        assert payload['exec_id'] == 'e-oserr'
+
+    @mark_asyncio
+    async def test_prestart_cancellation_releases_command_slot(self, agent):
+        class SingleMsgWS:
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                yield json.dumps({'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 'e-pre'})
+
+            send = AsyncMock()
+
+        started = False
+
+        async def never_runs(*_args, **_kwargs):
+            nonlocal started
+            started = True
+
+        agent.websocket = SingleMsgWS()
+        with patch.object(agent._executor, 'execute', side_effect=never_runs):
+            await agent._handle_messages()
+            assert agent._active_commands == 1
+            await agent._cleanup_session_resources()
+
+        assert started is False
+        assert agent._active_commands == 0
+
+    @mark_asyncio
+    async def test_execute_command_preserves_split_multibyte_utf8(self, agent):
+        agent.websocket = AsyncMock()
+        mock_process = AsyncMock()
+        mock_process.returncode = None
+        # 'ñ' in UTF-8 is b'\xc3\xb1', split across two consecutive read() chunks
+        mock_process.stdout.read.side_effect = [b'Espa\xc3', b'\xb1a\n', b'']
+        mock_process.stderr.read.side_effect = [b'']
+        mock_process.wait.return_value = 0
+
+        with patch('migasfree_agent.agent.get_migasfree_executable', return_value='migasfree'), patch(
+            'asyncio.create_subprocess_exec', return_value=mock_process
+        ):
+            await agent._handle_execute_command(
+                {'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 'e-utf8'}
+            )
+
+        outputs = [
+            json.loads(c[0][0])['data']
+            for c in agent.websocket.send.call_args_list
+            if json.loads(c[0][0]).get('type') == 'exec_output'
+        ]
+        assert ''.join(outputs) == 'España\n'
+        assert '\ufffd' not in ''.join(outputs)
+
+    @mark_asyncio
+    async def test_tunnels_close_writer_propagates_cancelled_error_python37(self):
+        from migasfree_agent.tunnels import _close_stream_writer
+
+        mock_writer = MagicMock()
+        mock_writer.wait_closed = AsyncMock(side_effect=asyncio.CancelledError)
+        with pytest.raises(asyncio.CancelledError):
+            await _close_stream_writer(mock_writer, timeout=0.1)
+
+    @mark_asyncio
+    async def test_fetch_relay_refuses_redirect_and_uppercase_wss_attaches_ssl(self, agent):
+        redirect_resp = MagicMock(status_code=307)
+        agent.session.post = MagicMock(return_value=redirect_resp)
+        assert await agent._fetch_relay_assignment() is None
+        assert agent.session.post.call_args[1]['allow_redirects'] is False
+
+        agent.server_url = 'WSS://relay.example/ws'
+        assert agent._build_connect_kwargs()['ssl'] is agent.ssl_config.context
+
+    @mark_asyncio
+    async def test_get_active_services_async_and_connect_backoff_doubling(self, agent):
+        with patch(
+            'migasfree_agent.tunnels.is_port_open_async',
+            AsyncMock(side_effect=lambda p: p == 22),
+        ):
+            active = await agent._tunnel_manager.get_active_services_async()
+        assert active == ['ssh']
+
+        sleep_delays = []
+
+        async def track_sleep(d):
+            sleep_delays.append(d)
+            if len(sleep_delays) >= 2:
+                raise asyncio.CancelledError()
+
+        agent._fetch_relay_assignment = AsyncMock(return_value=None)
+        with patch('asyncio.sleep', side_effect=track_sleep), pytest.raises(asyncio.CancelledError):
+            await agent.connect()
+        assert len(sleep_delays) == 2
+        assert 5.0 <= sleep_delays[0] <= 6.0
+        assert 10.0 <= sleep_delays[1] <= 11.0

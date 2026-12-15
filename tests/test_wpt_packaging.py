@@ -1,6 +1,5 @@
 import importlib.util
 import os
-import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -52,31 +51,50 @@ class TestWPTInstallScript:
         ):
             assert wpt_install.get_wpt_bin_dir() == ''
 
-    def test_get_log_dir_uses_programdata_and_rejects_symlink(self, tmp_path):
-        with patch.dict(os.environ, {'PROGRAMDATA': str(tmp_path)}, clear=False):
-            log_dir = wpt_install._get_log_dir()
-        assert log_dir == str(tmp_path / 'migasfree-agent')
+    def test_get_log_dir_uses_install_dir_and_rejects_symlink_or_missing_icacls(self, tmp_path):
+        install_dir = tmp_path / 'pf' / 'migasfree-agent'
+        install_dir.mkdir(parents=True)
+        log_dir = wpt_install._get_log_dir(str(install_dir))
+        assert log_dir == str(install_dir / 'logs')
         assert os.path.isdir(log_dir)
 
-        symlink_pd = tmp_path / 'pd_sym'
-        symlink_pd.mkdir()
+        sym_install = tmp_path / 'sym_install'
+        sym_install.mkdir()
         target_dir = tmp_path / 'target'
         target_dir.mkdir()
-        os.symlink(str(target_dir), str(symlink_pd / 'migasfree-agent'))
-        with patch.dict(os.environ, {'PROGRAMDATA': str(symlink_pd)}, clear=False), pytest.raises(RuntimeError):
-            wpt_install._get_log_dir()
+        os.symlink(str(target_dir), str(sym_install / 'logs'))
+        with pytest.raises(RuntimeError):
+            wpt_install._get_log_dir(str(sym_install))
 
-        win_pd = tmp_path / 'win_pd'
-        with patch.dict(os.environ, {'PROGRAMDATA': str(win_pd)}, clear=False), patch.object(
-            wpt_install.sys, 'platform', 'win32'
-        ), patch.object(wpt_install, '_find_trusted_tool', return_value=r'C:\Windows\System32\icacls.exe'), patch(
-            'subprocess.run'
-        ) as mock_run:
-            wpt_install._get_log_dir()
+        win_install = tmp_path / 'win_install'
+        win_install.mkdir()
+        with patch.object(wpt_install.sys, 'platform', 'win32'), patch.object(
+            wpt_install, '_find_trusted_tool', return_value=r'C:\Windows\System32\icacls.exe'
+        ), patch('subprocess.run') as mock_run:
+            wpt_install._get_log_dir(str(win_install))
         mock_run.assert_called_once()
         cmd = mock_run.call_args[0][0]
         assert '*S-1-5-18:(OI)(CI)F' in cmd
         assert '*S-1-5-32-544:(OI)(CI)F' in cmd
+
+        # Fails closed on win32 when icacls.exe is missing
+        with patch.object(wpt_install.sys, 'platform', 'win32'), patch.object(
+            wpt_install, '_find_trusted_tool', return_value=None
+        ), pytest.raises(RuntimeError):
+            wpt_install._get_log_dir(str(win_install))
+
+    def test_stop_service_ends_scheduled_task_on_upgrade(self):
+        with patch.object(wpt_install.sys, 'platform', 'win32'), patch.object(
+            wpt_install, '_get_nssm_exe', return_value=None
+        ), patch.object(
+            wpt_install,
+            '_find_trusted_tool',
+            side_effect=lambda name: r'C:\Windows\System32\schtasks.exe' if name == 'schtasks.exe' else None,
+        ), patch('subprocess.run', return_value=MagicMock(returncode=1)) as mock_run, patch('time.sleep'):
+            wpt_install.stop_service()
+
+        cmds = [c[0][0] for c in mock_run.call_args_list]
+        assert [r'C:\Windows\System32\schtasks.exe', '/end', '/tn', wpt_install.SERVICE_NAME] in cmds
 
     def test_configure_service_fails_closed_without_trusted_schtasks(self, tmp_path):
         with patch.object(wpt_install, '_get_nssm_exe', return_value=None), patch.object(
@@ -150,17 +168,19 @@ class TestWPTInstallScript:
             assert call[1].get('shell', False) is False
             assert call[1].get('check') is True
 
-    def test_configure_service_nssm_logs_in_programdata(self, tmp_path):
-        with patch.object(wpt_install, '_get_nssm_exe', return_value=r'C:\Program Files\nssm\nssm.exe'), patch.dict(
-            os.environ, {'PROGRAMDATA': str(tmp_path)}, clear=False
-        ), patch('subprocess.run') as mock_run:
-            ok = wpt_install.configure_service(r'C:\Program Files\migasfree-agent\migasfree-agent.exe', str(tmp_path))
+    def test_configure_service_nssm_logs_in_install_dir(self, tmp_path):
+        install_dir = tmp_path / 'Program Files' / 'migasfree-agent'
+        install_dir.mkdir(parents=True)
+        with patch.object(wpt_install, '_get_nssm_exe', return_value=r'C:\Program Files\nssm\nssm.exe'), patch(
+            'subprocess.run'
+        ) as mock_run:
+            ok = wpt_install.configure_service(str(install_dir / 'migasfree-agent.exe'), str(install_dir))
 
         assert ok is True
         cmds = [c[0][0] for c in mock_run.call_args_list]
         stdout_cmds = [cmd for cmd in cmds if 'AppStdout' in cmd]
         assert len(stdout_cmds) == 1
-        assert str(tmp_path / 'migasfree-agent' / 'agent.log') in stdout_cmds[0]
+        assert str(install_dir / 'logs' / 'agent.log') in stdout_cmds[0]
 
 
 class TestWPTRemoveScript:
@@ -194,12 +214,15 @@ class TestWPTRemoveScript:
         shim = wpt_dir / wpt_remove.SHIM_NAME
         shim.write_text('@echo off\n', encoding='utf-8')
 
+        with patch.dict(os.environ, {'PROGRAMFILES': str(tmp_path)}, clear=False), patch(
+            'os.remove', side_effect=PermissionError('access denied')
+        ):
+            assert wpt_remove.remove_shim() is False
+        assert shim.exists()
+
         with patch.dict(os.environ, {'PROGRAMFILES': str(tmp_path)}, clear=False):
             assert wpt_remove.remove_shim() is True
         assert not shim.exists()
-
-        # Verify subprocess.SubprocessError isn't masked on removal helper check
-        assert issubclass(subprocess.CalledProcessError, Exception)
 
     def test_remove_service_fails_closed_without_trusted_schtasks_and_main(self, tmp_path):
         with patch.object(wpt_remove, '_get_nssm_exe', return_value=None), patch.object(

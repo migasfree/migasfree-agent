@@ -51,14 +51,13 @@ class MultiProtocolAgent:
 
 ### Data Models (Internal State)
 
-The agent uses `@dataclass` (with the `dataclasses` backport on Python 3.6) to track state.
+The agent uses plain Python classes (`__init__`) compatible with **Python 3.6+** stdlib (no external `dataclasses` dependency) to track state.
 
 #### `TunnelInfo`
 
-Information for an active, persistent TCP-to-WebSocket bridge.
+Information for an active, persistent TCP-to-WebSocket bridge (`migasfree_agent/tunnels.py`):
 
 ```python
-@dataclass
 class TunnelInfo:
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
@@ -68,24 +67,24 @@ class TunnelInfo:
     client_cn: Optional[str] = None
     write_queue: Optional[asyncio.Queue] = None
     writer_task: Optional[asyncio.Task] = None
+    queued_bytes: int = 0
 ```
 
 #### `SSLConfig`
 
-Security context and TLS/mTLS credential management.
+Security context and TLS/mTLS credential management (`migasfree_agent/ssl_config.py`):
 
 ```python
-@dataclass
 class SSLConfig:
     fqdn: str
     key_file: str
     cert_file: str
     ca_file: str
     verify_hostname: bool = True
-    ca_enabled: bool = field(init=False)
-    client_cert_enabled: bool = field(init=False)
-    mtls_enabled: bool = field(init=False)
-    context: ssl.SSLContext = field(init=False)
+    ca_enabled: bool
+    client_cert_enabled: bool
+    mtls_enabled: bool
+    context: ssl.SSLContext
 ```
 
 ---
@@ -126,7 +125,7 @@ The discovery endpoint that assigns agents to relays (`_fetch_relay_assignment()
 - **Method**: `POST`
 - **Payload**: `{"id": <agent_id>, "name": <hostname>, "services": [...]}`
 - **Response**: `{"relay": "wss://..."}`
-- **Auth / TLS**: Sends `cert=(cert_file, key_file)` when `client_cert_enabled` is `True`; verifies server with `ca_file` when `ca_enabled` (omitting OS public CAs in `StrictSSLCompatAdapter` when `verify_hostname=False`), or the OS trust store when `verify_hostname=True`. `SSLConfig` fails closed if `verify_hostname=False` lacks a valid `ca_file`.
+- **Auth / TLS**: Sends `cert=(cert_file, key_file)` when `client_cert_enabled` is `True`; verifies server with `ca_file` when `ca_enabled` (omitting OS public CAs in `StrictSSLCompatAdapter` when `verify_hostname=False`), or the OS trust store when `verify_hostname=True`. Fails closed on HTTP redirects (`allow_redirects=False`) or when `verify_hostname=False` lacks a valid `ca_file`.
 
 ---
 
@@ -140,10 +139,13 @@ The discovery endpoint that assigns agents to relays (`_fetch_relay_assignment()
 | `ALLOWED_COMMANDS` | `['migasfree']` | Whitelist for remote execution |
 | `PORT_CHECK_TIMEOUT` | `0.5` | Timeout to probe local TCP service ports (seconds) |
 | `TUNNEL_CONNECT_TIMEOUT` | `5.0` | Timeout for `asyncio.open_connection` (seconds) |
+| `TUNNEL_CLOSE_TIMEOUT` | `2.0` | Timeout for `writer.wait_closed()` teardown (seconds) |
 | `SUBPROCESS_TIMEOUT` | `15` | Timeout for `migasfree conf` / `info id` startup calls (seconds) |
 | `COMMAND_EXEC_TIMEOUT` | `1800` | Maximum runtime for remote `execute_command` (seconds) |
 | `MAX_CONCURRENT_TUNNELS` | `50` | Maximum simultaneous active TCP tunnels |
 | `MAX_CONCURRENT_COMMANDS` | `10` | Maximum simultaneous background commands |
-| `TUNNEL_WRITE_QUEUE_SIZE` | `256` | Bounded per-tunnel write queue capacity |
+| `TUNNEL_WRITE_QUEUE_SIZE` | `256` | Bounded per-tunnel write queue capacity (messages) |
+| `TUNNEL_WRITE_QUEUE_MAX_BYTES` | `4194304` (`4 MiB`) | Bounded per-tunnel write queue memory limit (bytes) |
+| `STREAM_READ_SIZE` | `8192` | Remote command `stdout`/`stderr` incremental read size (bytes) |
 | `BUFFER_SIZE` | `8192` | TCP read chunk size (bytes) |
 | `WEBSOCKET_CONFIG` | `ping_interval=20, ping_timeout=60, close_timeout=10, max_size=10**7` | Default kwargs passed to `websockets.connect()` |

@@ -26,7 +26,7 @@ Always use a virtual environment (e.g., `.venv`).
 
 ## 3. Code Style & Conventions
 
-- **Compatibility**: Code MUST be strictly compatible with **Python 3.6+** because `migasfree-agent` accompanies `migasfree-client` on legacy managed systems. Handle `dataclasses` backport, `subprocess.run(..., universal_newlines=True)` (never `text=True`), and `asyncio` loop differences carefully.
+- **Compatibility**: Code MUST be strictly compatible with **Python 3.6+** because `migasfree-agent` accompanies `migasfree-client` on legacy managed systems. Avoid `@dataclass` (stdlib only since 3.7), `subprocess.run(..., universal_newlines=True)` (never `text=True`), and handle `asyncio` loop differences carefully.
 - **Linter/Formatter**: Ruff is authoritative.
 - **Quote Style**: Single quotes (`'`) are preferred.
 - **Async Patterns**: Use modern `asyncio` features but maintain fallback for Python 3.6 (e.g., `asyncio.get_event_loop().run_until_complete()` instead of `asyncio.run()`). For background tasks, use `asyncio.ensure_future()` instead of `asyncio.create_task()`, and always handle clean cancellation in `finally` blocks and `suppress(asyncio.CancelledError)`.

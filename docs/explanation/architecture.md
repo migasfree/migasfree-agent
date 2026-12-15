@@ -88,6 +88,7 @@ erDiagram
         string client_cn
         Queue write_queue
         Task writer_task
+        int queued_bytes
     }
 
     SSLConfig {
@@ -153,7 +154,7 @@ stateDiagram-v2
 ### Resource Cleanup & Backpressure
 
 - **Disconnect Teardown**: On WebSocket disconnect, `_cleanup_session_resources()` clears `self.websocket = None`, closes every active tunnel in `self.tcp_tunnels`, cancels pending `self.background_tasks`, and terminates/kills any running `execute_command` subprocesses.
-- **No Head-of-Line Blocking**: Inbound `tunnel_data` is pushed via `put_nowait` onto a bounded per-tunnel `asyncio.Queue` (`TUNNEL_WRITE_QUEUE_SIZE = 256`) drained by `TunnelManager.write_loop()` (`tunnels.py`); slow tunnels that overflow the queue are closed cleanly without stalling other tunnels.
+- **No Head-of-Line Blocking**: Inbound `tunnel_data` is pushed via `put_nowait` onto a bounded per-tunnel `asyncio.Queue` (`TUNNEL_WRITE_QUEUE_SIZE = 256`, `TUNNEL_WRITE_QUEUE_MAX_BYTES = 4 MiB`) drained by `TunnelManager.forward_ws_to_service()` (`tunnels.py`); slow tunnels that overflow the queue are closed cleanly without stalling other tunnels.
 - **Shutdown**: `main()` catches `KeyboardInterrupt` and `_async_main()` closes `agent.session` in a `finally` block.
 
 ### Unregistered Client Behavior

@@ -35,13 +35,13 @@ graph TD
 
 ### 2.2 No-Shell Subprocess Execution & Windows Wrapper Hardening
 
-* Commands are parsed via `shlex.split(command)` and launched exclusively with `asyncio.create_subprocess_exec(*command_parts, stdin=asyncio.subprocess.DEVNULL, ...)` — never `create_subprocess_shell` or `shell=True`.
-* **Windows `.exe` Resolution**: When `base_command == 'migasfree'`, `get_migasfree_executable()` resolves `migasfree.exe` preferring trusted install roots first — Windows Registry `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\migasfree.exe` and `%PROGRAMFILES%\migasfree-client\migasfree.exe` / `%PROGRAMFILES(X86)%\migasfree-client\migasfree.exe` — before falling back to `shutil.which('migasfree.exe')` under trusted roots. If only a `.cmd`/`.bat` wrapper is resolved, `CommandExecutor.execute()` refuses execution with `exec_error` so `CreateProcess` never invokes `cmd.exe /c`.
+* Commands are parsed via `shlex.split(command, posix=(sys.platform != 'win32'))` and launched exclusively with `asyncio.create_subprocess_exec(*command_parts, stdin=asyncio.subprocess.DEVNULL, ...)` — never `create_subprocess_shell` or `shell=True`.
+* **Windows `.exe` Resolution**: When `base_command == 'migasfree'`, `get_migasfree_executable()` resolves `migasfree.exe` strictly from trusted locations — Windows Registry `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\migasfree.exe`, `%PROGRAMFILES%\migasfree-client\migasfree.exe` / `%PROGRAMFILES(X86)%\migasfree-client\migasfree.exe`, or `shutil.which('migasfree.exe')` under trusted system roots — and **fails closed** (`FileNotFoundError`) if none is found (never falling back to untrusted `PATH`/`CWD` or `.cmd`/`.bat` shims). `CommandExecutor.execute()` also rejects any `.cmd`/`.bat` resolved path with `exec_error`.
 
 ### 2.3 Concurrency, Environment & Timeout Guards
 
-* **Concurrency Cap**: `_handle_messages()` synchronously reserves slots via `CommandExecutor.try_reserve_slot()` against `MAX_CONCURRENT_COMMANDS = 10`, returning `exec_error` when exceeded.
-* **Environment Precedence**: Inherits `os.environ` first, then applies forced `'TERM': 'xterm-256color'`, `'FORCE_COLOR': '1'`, `'CLICOLOR_FORCE': '1'`, and `'PYTHONUNBUFFERED': '1'` overrides so parent environment variables cannot disable color or unbuffered output.
+* **Concurrency Cap**: `_handle_messages()` synchronously reserves slots via `CommandExecutor.try_reserve_slot()` against `MAX_CONCURRENT_COMMANDS = 10` and releases via `task.add_done_callback()`, returning `exec_error` when exceeded.
+* **Environment Precedence**: Strips loader/import injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PYTHONPATH`, `PYTHONHOME`) from inherited `os.environ`, then applies forced `'TERM': 'xterm-256color'`, `'FORCE_COLOR': '1'`, `'CLICOLOR_FORCE': '1'`, and `'PYTHONUNBUFFERED': '1'` overrides.
 * **Timeout & Cancellation**: Execution is bounded by `COMMAND_EXEC_TIMEOUT = 1800` seconds. On timeout, WebSocket disconnect (`asyncio.CancelledError`), or failure, `CommandExecutor.terminate_process()` sends `SIGTERM`/terminate and escalates to kill after 3 seconds.
 
 ---
@@ -61,7 +61,7 @@ graph TD
 
 ### 3.2 Outbound `exec_output`
 
-Sent per decoded UTF-8 chunk/line from `stdout` or `stderr` (`errors='replace'`, avoiding 64 KiB `readline()` limits):
+Sent per decoded UTF-8 chunk (`codecs.getincrementaldecoder('utf-8')(errors='replace')` over `STREAM_READ_SIZE = 8192` reads):
 
 ```json
 {

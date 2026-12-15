@@ -1,5 +1,9 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = [
+    "setuptools>=42.0,<60.0;python_version<'3.7'",
+    "setuptools>=61.0;python_version>='3.7'",
+    "wheel",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -38,7 +42,6 @@ dependencies = [
     "requests>=2.28.0;python_version>='3.7'",
     "websockets>=8.1,<10.0;python_version<'3.7'",
     "websockets>=10.0;python_version>='3.7'",
-    "dataclasses;python_version<'3.7'",
 ]
 
 [project.optional-dependencies]

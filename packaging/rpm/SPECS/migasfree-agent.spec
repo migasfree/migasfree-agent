@@ -1,4 +1,5 @@
 %{!?version: %define version 1.5.0}
+%{!?_unitdir: %define _unitdir /usr/lib/systemd/system}
 Name:           migasfree-agent
 Version:        %{version}
 Release:        1%{?dist}
@@ -27,17 +28,17 @@ Agent to facilitate remote access via SSH, VNC, RDP through a WebSocket tunnel.
 rm -rf $RPM_BUILD_ROOT
 mkdir -p $RPM_BUILD_ROOT/usr/bin
 mkdir -p $RPM_BUILD_ROOT/usr/share/migasfree-agent
-mkdir -p $RPM_BUILD_ROOT/lib/systemd/system
+mkdir -p $RPM_BUILD_ROOT%{_unitdir}
 
 install -m 755 %{SOURCE0} $RPM_BUILD_ROOT/usr/bin/migasfree-agent
 tar -xzf %{SOURCE2} -C $RPM_BUILD_ROOT/usr/share/migasfree-agent
 chmod 644 $RPM_BUILD_ROOT/usr/share/migasfree-agent/migasfree_agent/*.py $RPM_BUILD_ROOT/usr/share/migasfree-agent/migasfree_agent/py.typed
-install -m 644 %{SOURCE1} $RPM_BUILD_ROOT/lib/systemd/system/migasfree-agent.service
+install -m 644 %{SOURCE1} $RPM_BUILD_ROOT%{_unitdir}/migasfree-agent.service
 
 %files
 /usr/bin/migasfree-agent
 /usr/share/migasfree-agent
-/lib/systemd/system/migasfree-agent.service
+%{_unitdir}/migasfree-agent.service
 
 %post
 # Environment check: Skip if systemd is not active (e.g., during docker build)
@@ -61,6 +62,9 @@ if [ $1 -eq 0 ] && [ -d /run/systemd/system ]; then
 fi
 
 %postun
+if [ $1 -eq 0 ]; then
+    rm -rf /usr/share/migasfree-agent/migasfree_agent/__pycache__
+fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
 fi

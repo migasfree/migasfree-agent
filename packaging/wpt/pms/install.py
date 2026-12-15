@@ -131,14 +131,15 @@ def update_pkg_list(target_dir: str) -> None:
         for item in archives:
             files.append(os.path.join(root, item))
 
-    with open(pkg_list, 'w', encoding='utf-8') as f:
+    tmp_pkg_list = f'{pkg_list}.tmp.{os.getpid()}'
+    with open(tmp_pkg_list, 'w', encoding='utf-8') as f:
         for path in sorted(files):
             f.write(f'{path}\n')
+    os.replace(tmp_pkg_list, pkg_list)
 
 
-def _get_log_dir() -> str:
-    program_data = os.environ.get('PROGRAMDATA', r'C:\ProgramData')
-    log_dir = os.path.join(program_data, 'migasfree-agent')
+def _get_log_dir(install_dir: str) -> str:
+    log_dir = os.path.join(install_dir, 'logs')
     if os.path.islink(log_dir):
         raise RuntimeError(f"Refusing symlink/reparse log directory: '{log_dir}'")
     os.makedirs(log_dir, mode=0o700, exist_ok=True)
@@ -147,27 +148,25 @@ def _get_log_dir() -> str:
 
     if sys.platform == 'win32':
         icacls_exe = _find_trusted_tool('icacls.exe')
-        if icacls_exe:
-            try:
-                subprocess.run(
-                    [
-                        icacls_exe,
-                        log_dir,
-                        '/inheritance:r',
-                        '/grant:r',
-                        '*S-1-5-18:(OI)(CI)F',
-                        '*S-1-5-32-544:(OI)(CI)F',
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    universal_newlines=True,
-                )
-            except subprocess.CalledProcessError as e:
-                print(
-                    f"Warning: Failed to tighten ACLs on '{log_dir}': {e.stderr or e}",
-                    file=sys.stderr,
-                )
+        if not icacls_exe:
+            raise RuntimeError('Could not locate trusted icacls.exe to restrict log directory permissions.')
+        try:
+            subprocess.run(
+                [
+                    icacls_exe,
+                    log_dir,
+                    '/inheritance:r',
+                    '/grant:r',
+                    '*S-1-5-18:(OI)(CI)F',
+                    '*S-1-5-32-544:(OI)(CI)F',
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+            )
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f"Failed to restrict ACLs on '{log_dir}': {e.stderr or e}") from e
     return log_dir
 
 
@@ -181,8 +180,8 @@ def configure_service(exe_path: str, install_dir: str) -> bool:
             [nssm_exe, 'remove', SERVICE_NAME, 'confirm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
 
-        log_file = os.path.join(_get_log_dir(), 'agent.log')
         try:
+            log_file = os.path.join(_get_log_dir(install_dir), 'agent.log')
             subprocess.run([nssm_exe, 'install', SERVICE_NAME, exe_path], check=True)
             subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'AppDirectory', install_dir], check=True)
             subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'DisplayName', 'Migasfree Agent'], check=True)
@@ -200,7 +199,7 @@ def configure_service(exe_path: str, install_dir: str) -> bool:
             subprocess.run([nssm_exe, 'start', SERVICE_NAME], check=True)
             print('Service created and started successfully.')
             return True
-        except subprocess.CalledProcessError as e:
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
             print(f'Error configuring NSSM service: {e}', file=sys.stderr)
             return False
 
@@ -254,6 +253,14 @@ def stop_service() -> None:
         subprocess.run([nssm_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif sc_exe:
         subprocess.run([sc_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    schtasks_exe = _find_trusted_tool('schtasks.exe')
+    if schtasks_exe:
+        end_res = subprocess.run(
+            [schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        if end_res.returncode == 0:
+            time.sleep(1.0)
 
     if not sc_exe:
         time.sleep(1.0)
