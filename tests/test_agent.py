@@ -657,14 +657,16 @@ class TestCLIConfigAndExecutable:
 
     def test_load_migasfree_config_and_cid(self):
         mock_res = MagicMock(stdout='{"server": "srv", "verify_hostname": false}')
-        with patch('subprocess.run', return_value=mock_res) as mock_run:
+        with patch('migasfree_agent.config.get_migasfree_executable', return_value='migasfree'), patch(
+            'subprocess.run', return_value=mock_res
+        ) as mock_run:
             cfg = load_migasfree_config()
             assert cfg['server'] == 'srv'
             assert mock_run.call_args[1]['universal_newlines'] is True
             assert 'text' not in mock_run.call_args[1]
 
         mock_cid = MagicMock(stdout='42\n')
-        with patch(
+        with patch('migasfree_agent.config.get_migasfree_executable', return_value='migasfree'), patch(
             'subprocess.run', side_effect=[subprocess.SubprocessError('perm'), mock_cid]
         ) as mock_run, patch.object(sys, 'platform', 'linux'), patch('os.geteuid', return_value=1000, create=True):
             assert load_migasfree_cid() == 42
@@ -796,7 +798,9 @@ class TestCLIConfigAndExecutable:
 
     def test_load_migasfree_config_rejects_non_dict_json(self):
         mock_res = MagicMock(stdout='["not", "a", "dict"]')
-        with patch('subprocess.run', return_value=mock_res), pytest.raises(RuntimeError):
+        with patch('migasfree_agent.config.get_migasfree_executable', return_value='migasfree'), patch(
+            'subprocess.run', return_value=mock_res
+        ), pytest.raises(RuntimeError):
             load_migasfree_config()
 
     @mark_asyncio
@@ -817,9 +821,9 @@ class TestCLIConfigAndExecutable:
         mock_process.terminate = MagicMock()
         mock_process.kill = MagicMock()
 
-        with patch('asyncio.create_subprocess_exec', AsyncMock(return_value=mock_process)), patch(
-            'migasfree_agent.executor.COMMAND_EXEC_TIMEOUT', 0.01
-        ):
+        with patch('migasfree_agent.agent.get_migasfree_executable', return_value='migasfree'), patch(
+            'asyncio.create_subprocess_exec', AsyncMock(return_value=mock_process)
+        ), patch('migasfree_agent.executor.COMMAND_EXEC_TIMEOUT', 0.01):
             await agent._handle_execute_command(
                 {'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 't1'}
             )
@@ -849,7 +853,10 @@ class TestCLIConfigAndExecutable:
         mock_process.stderr.read = AsyncMock(return_value=b'')
         mock_process.wait = AsyncMock(side_effect=[asyncio.TimeoutError, -9])
 
-        with patch.object(sys, 'platform', 'linux'), patch('os.killpg', create=True) as mock_killpg, patch(
+        sigkill = getattr(signal, 'SIGKILL', 9)
+        with patch.object(sys, 'platform', 'linux'), patch.object(signal, 'SIGKILL', sigkill, create=True), patch(
+            'os.killpg', create=True
+        ) as mock_killpg, patch('migasfree_agent.agent.get_migasfree_executable', return_value='migasfree'), patch(
             'asyncio.create_subprocess_exec', AsyncMock(return_value=mock_process)
         ), patch('migasfree_agent.executor.COMMAND_EXEC_TIMEOUT', 0.01):
             await agent._handle_execute_command(
@@ -858,7 +865,7 @@ class TestCLIConfigAndExecutable:
 
         assert [c[0] for c in mock_killpg.call_args_list] == [
             (43210, signal.SIGTERM),
-            (43210, signal.SIGKILL),
+            (43210, sigkill),
         ]
 
     def test_main_handles_keyboard_interrupt(self):

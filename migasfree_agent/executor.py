@@ -114,7 +114,7 @@ class CommandExecutor:
                 with suppress(ProcessLookupError, PermissionError):
                     if pgid is not None:
                         try:
-                            os.killpg(pgid, signal.SIGKILL)
+                            os.killpg(pgid, getattr(signal, 'SIGKILL', signal.SIGTERM))
                         except (ProcessLookupError, PermissionError, OSError):
                             process.kill()
                     else:
