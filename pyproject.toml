@@ -36,7 +36,6 @@ keywords = ["migasfree", "agent", "tunnel", "ssh", "vnc", "rdp", "websocket", "r
 dependencies = [
     "requests>=2.28.0",
     "websockets>=10.0",
-    "migasfree-client>=5.0",
     "dataclasses;python_version<'3.7'",
 ]
 

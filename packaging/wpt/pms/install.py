@@ -2,12 +2,63 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from typing import Optional
 
 # Windows HKLM App Paths key location
 APP_PATHS_BASE = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths'
 EXE_NAME = 'migasfree-agent.exe'
 SHIM_NAME = 'migasfree-agent.cmd'
 SERVICE_NAME = 'migasfree-agent'
+
+
+def _trusted_system_roots() -> list:
+    roots = []
+    for env_key in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'SYSTEMROOT', 'WINDIR'):
+        val = os.environ.get(env_key)
+        if val:
+            roots.append(os.path.abspath(val))
+    return roots
+
+
+def _is_under_trusted_root(candidate_dir: str) -> bool:
+    abs_candidate = os.path.abspath(candidate_dir)
+    for root in _trusted_system_roots():
+        try:
+            if os.path.commonpath([os.path.normcase(root), os.path.normcase(abs_candidate)]) == os.path.normcase(root):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _find_trusted_tool(exe_name: str, extra_candidates: Optional[list] = None) -> Optional[str]:
+    """Resolves a system or Program Files executable without trusting arbitrary PATH directories."""
+    for candidate in extra_candidates or []:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+
+    system_root = os.environ.get('SYSTEMROOT') or os.environ.get('WINDIR') or r'C:\Windows'
+    system32_candidate = os.path.join(system_root, 'System32', exe_name)
+    if os.path.isfile(system32_candidate):
+        return system32_candidate
+
+    found = shutil.which(exe_name)
+    if found and _is_under_trusted_root(os.path.dirname(found)):
+        return found
+    return None
+
+
+def _get_nssm_exe() -> Optional[str]:
+    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
+    program_files_x86 = os.environ.get('PROGRAMFILES(X86)', r'C:\Program Files (x86)')
+    candidates = [
+        os.path.join(program_files, 'nssm', 'win64', 'nssm.exe'),
+        os.path.join(program_files, 'nssm', 'nssm.exe'),
+        os.path.join(program_files_x86, 'nssm', 'win32', 'nssm.exe'),
+        os.path.join(program_files_x86, 'nssm', 'nssm.exe'),
+    ]
+    return _find_trusted_tool('nssm.exe', candidates)
 
 
 def register_in_app_paths(exe_path: str, install_dir: str) -> bool:
@@ -30,16 +81,16 @@ def register_in_app_paths(exe_path: str, install_dir: str) -> bool:
 
 
 def get_wpt_bin_dir() -> str:
-    """Finds the directory where wpt is installed."""
+    """Finds the trusted directory where wpt is installed."""
+    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
+    wpt_default = os.path.join(program_files, 'wpt')
+    if os.path.isfile(os.path.join(wpt_default, 'wpt.exe')) or os.path.isdir(wpt_default):
+        return wpt_default
+
     path_dirs = os.environ.get('PATH', '').split(os.pathsep)
     for d in path_dirs:
-        if os.path.exists(os.path.join(d, 'wpt.exe')):
+        if d and _is_under_trusted_root(d) and os.path.isfile(os.path.join(d, 'wpt.exe')):
             return d
-
-    program_files = os.environ.get('PROGRAMFILES', 'C:\\Program Files')
-    wpt_default = os.path.join(program_files, 'wpt')
-    if os.path.isdir(wpt_default):
-        return wpt_default
 
     return ''
 
@@ -79,59 +130,149 @@ def update_pkg_list(target_dir: str) -> None:
             f.write(f'{path}\n')
 
 
-def configure_service(exe_path: str, install_dir: str):
+def _get_log_dir() -> str:
+    program_data = os.environ.get('PROGRAMDATA', r'C:\ProgramData')
+    log_dir = os.path.join(program_data, 'migasfree-agent')
+    os.makedirs(log_dir, exist_ok=True)
+    return log_dir
+
+
+def configure_service(exe_path: str, install_dir: str) -> bool:
     """Configures the agent to run as a Windows service using NSSM or schtasks."""
-    if shutil.which('nssm'):
+    nssm_exe = _get_nssm_exe()
+    if nssm_exe:
         print('Using NSSM to configure the service...')
-        subprocess.run(['nssm', 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([nssm_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(
-            ['nssm', 'remove', SERVICE_NAME, 'confirm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            [nssm_exe, 'remove', SERVICE_NAME, 'confirm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
 
+        log_file = os.path.join(_get_log_dir(), 'agent.log')
         try:
-            subprocess.run(['nssm', 'install', SERVICE_NAME, exe_path], check=True)
-            subprocess.run(['nssm', 'set', SERVICE_NAME, 'AppDirectory', install_dir], check=True)
-            subprocess.run(['nssm', 'set', SERVICE_NAME, 'DisplayName', 'Migasfree Agent'], check=True)
+            subprocess.run([nssm_exe, 'install', SERVICE_NAME, exe_path], check=True)
+            subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'AppDirectory', install_dir], check=True)
+            subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'DisplayName', 'Migasfree Agent'], check=True)
             subprocess.run(
-                ['nssm', 'set', SERVICE_NAME, 'Description', 'Multi-protocol TCP tunnel agent for remote access'],
+                [nssm_exe, 'set', SERVICE_NAME, 'Description', 'Multi-protocol TCP tunnel agent for remote access'],
                 check=True,
             )
-            subprocess.run(['nssm', 'set', SERVICE_NAME, 'Start', 'SERVICE_AUTO_START'], check=True)
-            subprocess.run(
-                ['nssm', 'set', SERVICE_NAME, 'AppStdout', os.path.join(install_dir, 'agent.log')], check=True
-            )
-            subprocess.run(
-                ['nssm', 'set', SERVICE_NAME, 'AppStderr', os.path.join(install_dir, 'agent.log')], check=True
-            )
-            subprocess.run(['nssm', 'set', SERVICE_NAME, 'AppRotateFiles', '1'], check=True)
-            subprocess.run(['nssm', 'set', SERVICE_NAME, 'AppRotateBytes', '1048576'], check=True)
+            subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'Start', 'SERVICE_AUTO_START'], check=True)
+            subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'AppStdout', log_file], check=True)
+            subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'AppStderr', log_file], check=True)
+            subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'AppRotateFiles', '1'], check=True)
+            subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'AppRotateBytes', '1048576'], check=True)
 
             print('Starting Migasfree Agent service...')
-            subprocess.run(['nssm', 'start', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run([nssm_exe, 'start', SERVICE_NAME], check=True)
             print('Service created and started successfully.')
+            return True
         except subprocess.CalledProcessError as e:
             print(f'Error configuring NSSM service: {e}', file=sys.stderr)
-    else:
-        print('NSSM not found. Creating scheduled task instead...')
-        cmd = f'schtasks /create /tn "{SERVICE_NAME}" /tr "\\"{exe_path}\\"" /sc onstart /ru SYSTEM /f'
-        subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return False
+
+    print('NSSM not found. Creating scheduled task instead...')
+    schtasks_exe = _find_trusted_tool('schtasks.exe') or 'schtasks'
+    try:
         subprocess.run(
-            f'schtasks /run /tn "{SERVICE_NAME}"', shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            [
+                schtasks_exe,
+                '/create',
+                '/tn',
+                SERVICE_NAME,
+                '/tr',
+                f'"{exe_path}"',
+                '/sc',
+                'onstart',
+                '/ru',
+                'SYSTEM',
+                '/f',
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
         )
+        subprocess.run(
+            [schtasks_exe, '/run', '/tn', SERVICE_NAME],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        print('Scheduled task created and started successfully.')
+        return True
+    except subprocess.CalledProcessError as e:
+        print(f'Error configuring scheduled task: {e.stderr or e}', file=sys.stderr)
+        return False
 
 
-def stop_service():
-    """Stops the service if it exists to unlock files for replacement/deletion."""
+def stop_service() -> None:
+    """Stops the service if it exists and waits briefly for file locks to release."""
     if sys.platform != 'win32':
         return
 
-    if shutil.which('nssm'):
-        subprocess.run(['nssm', 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    nssm_exe = _get_nssm_exe()
+    if nssm_exe:
+        subprocess.run([nssm_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        subprocess.run(['sc', 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sc_exe = _find_trusted_tool('sc.exe') or 'sc'
+        subprocess.run([sc_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    sc_exe = _find_trusted_tool('sc.exe')
+    if not sc_exe:
+        time.sleep(1.0)
+        return
+
+    for _ in range(10):
+        res = subprocess.run(
+            [sc_exe, 'query', SERVICE_NAME],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            universal_newlines=True,
+        )
+        if res.returncode != 0 or 'STOPPED' in res.stdout:
+            return
+        time.sleep(0.5)
 
 
-def main():
+def _relocate_files(wpt_install_dir: str, target_install_dir: str) -> None:
+    """Atomically swaps files from wpt_install_dir into target_install_dir with rollback."""
+    if not os.path.isdir(wpt_install_dir):
+        raise RuntimeError(f"WPT_INSTALL_DIR does not exist: '{wpt_install_dir}'")
+
+    staging_dir = f'{target_install_dir}.staging'
+    backup_dir = f'{target_install_dir}.backup'
+
+    for tmp in (staging_dir, backup_dir):
+        if os.path.exists(tmp):
+            shutil.rmtree(tmp)
+
+    shutil.copytree(wpt_install_dir, staging_dir)
+
+    had_existing = os.path.exists(target_install_dir)
+    try:
+        if had_existing:
+            os.replace(target_install_dir, backup_dir)
+        os.replace(staging_dir, target_install_dir)
+    except Exception:
+        if had_existing and os.path.exists(backup_dir) and not os.path.exists(target_install_dir):
+            os.replace(backup_dir, target_install_dir)
+        if os.path.exists(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    if os.path.exists(backup_dir):
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+    for item in os.listdir(wpt_install_dir):
+        item_path = os.path.join(wpt_install_dir, item)
+        if os.path.isfile(item_path) or os.path.islink(item_path):
+            os.remove(item_path)
+        elif os.path.isdir(item_path):
+            shutil.rmtree(item_path)
+
+
+def main() -> None:
     # Stop the running service (if any) to prevent file locks
     stop_service()
 
@@ -141,25 +282,14 @@ def main():
         print('Error: WPT_INSTALL_DIR is not set.', file=sys.stderr)
         sys.exit(1)
 
-    program_files = os.environ.get('PROGRAMFILES', 'C:\\Program Files')
+    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
     target_install_dir = os.path.join(program_files, 'migasfree-agent')
     target_exe_path = os.path.join(target_install_dir, EXE_NAME)
 
     print(f"[*] Relocating migasfree-agent files to '{target_install_dir}'...")
 
     try:
-        if os.path.exists(target_install_dir):
-            shutil.rmtree(target_install_dir)
-
-        shutil.copytree(wpt_install_dir, target_install_dir)
-
-        for item in os.listdir(wpt_install_dir):
-            item_path = os.path.join(wpt_install_dir, item)
-            if os.path.isfile(item_path):
-                os.remove(item_path)
-            elif os.path.isdir(item_path):
-                shutil.rmtree(item_path)
-
+        _relocate_files(wpt_install_dir, target_install_dir)
         print('[+] Files successfully relocated and managed cache cleared.')
     except Exception as e:
         print(f'Error relocating files: {e}', file=sys.stderr)
@@ -169,15 +299,16 @@ def main():
     update_pkg_list(target_install_dir)
 
     # 2. Register in App Paths
-    success = register_in_app_paths(target_exe_path, target_install_dir)
-    if not success:
+    if not register_in_app_paths(target_exe_path, target_install_dir):
         sys.exit(1)
 
     # 3. Create CLI shim
-    create_shim(target_exe_path)
+    if not create_shim(target_exe_path):
+        sys.exit(1)
 
     # 4. Configure Service
-    configure_service(target_exe_path, target_install_dir)
+    if not configure_service(target_exe_path, target_install_dir):
+        sys.exit(1)
 
     print('migasfree-agent installation completed successfully.')
     sys.exit(0)

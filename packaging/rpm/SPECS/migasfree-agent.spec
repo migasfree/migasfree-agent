@@ -1,4 +1,4 @@
-%{!?version: %define version 1.0.0}
+%{!?version: %define version 1.4.1}
 Name:           migasfree-agent
 Version:        %{version}
 Release:        1%{?dist}
@@ -61,5 +61,8 @@ if [ -d /run/systemd/system ]; then
 fi
 
 %changelog
-* Sat Dec 14 2024 Your Name <your.email@example.com> - 1.0.0-1
+* Mon Aug 10 2026 Alberto Gacías <alberto@migasfree.org> - 1.4.1-1
+- Enable systemd service upon package installation
+
+* Sat Dec 14 2024 Alberto Gacías <alberto@migasfree.org> - 1.0.0-1
 - Initial package

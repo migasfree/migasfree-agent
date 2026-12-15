@@ -2,12 +2,63 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from typing import Optional
 
-# HKLM App Paths key location
+# Windows HKLM App Paths key location
 APP_PATHS_KEY = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths'
 EXE_NAME = 'migasfree-agent.exe'
 SHIM_NAME = 'migasfree-agent.cmd'
 SERVICE_NAME = 'migasfree-agent'
+
+
+def _trusted_system_roots() -> list:
+    roots = []
+    for env_key in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'SYSTEMROOT', 'WINDIR'):
+        val = os.environ.get(env_key)
+        if val:
+            roots.append(os.path.abspath(val))
+    return roots
+
+
+def _is_under_trusted_root(candidate_dir: str) -> bool:
+    abs_candidate = os.path.abspath(candidate_dir)
+    for root in _trusted_system_roots():
+        try:
+            if os.path.commonpath([os.path.normcase(root), os.path.normcase(abs_candidate)]) == os.path.normcase(root):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _find_trusted_tool(exe_name: str, extra_candidates: Optional[list] = None) -> Optional[str]:
+    """Resolves a system or Program Files executable without trusting arbitrary PATH directories."""
+    for candidate in extra_candidates or []:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+
+    system_root = os.environ.get('SYSTEMROOT') or os.environ.get('WINDIR') or r'C:\Windows'
+    system32_candidate = os.path.join(system_root, 'System32', exe_name)
+    if os.path.isfile(system32_candidate):
+        return system32_candidate
+
+    found = shutil.which(exe_name)
+    if found and _is_under_trusted_root(os.path.dirname(found)):
+        return found
+    return None
+
+
+def _get_nssm_exe() -> Optional[str]:
+    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
+    program_files_x86 = os.environ.get('PROGRAMFILES(X86)', r'C:\Program Files (x86)')
+    candidates = [
+        os.path.join(program_files, 'nssm', 'win64', 'nssm.exe'),
+        os.path.join(program_files, 'nssm', 'nssm.exe'),
+        os.path.join(program_files_x86, 'nssm', 'win32', 'nssm.exe'),
+        os.path.join(program_files_x86, 'nssm', 'nssm.exe'),
+    ]
+    return _find_trusted_tool('nssm.exe', candidates)
 
 
 def remove_from_registry(exe_name: str) -> bool:
@@ -37,16 +88,16 @@ def remove_from_registry(exe_name: str) -> bool:
 
 
 def get_wpt_bin_dir() -> str:
-    """Finds the directory where wpt is installed."""
+    """Finds the trusted directory where wpt is installed."""
+    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
+    wpt_default = os.path.join(program_files, 'wpt')
+    if os.path.isfile(os.path.join(wpt_default, 'wpt.exe')) or os.path.isdir(wpt_default):
+        return wpt_default
+
     path_dirs = os.environ.get('PATH', '').split(os.pathsep)
     for d in path_dirs:
-        if os.path.exists(os.path.join(d, 'wpt.exe')):
+        if d and _is_under_trusted_root(d) and os.path.isfile(os.path.join(d, 'wpt.exe')):
             return d
-
-    program_files = os.environ.get('PROGRAMFILES', 'C:\\Program Files')
-    wpt_default = os.path.join(program_files, 'wpt')
-    if os.path.isdir(wpt_default):
-        return wpt_default
 
     return ''
 
@@ -68,22 +119,48 @@ def remove_shim() -> bool:
     return True
 
 
-def remove_service():
+def _wait_for_service_stop() -> None:
+    if sys.platform != 'win32':
+        return
+    sc_exe = _find_trusted_tool('sc.exe')
+    if not sc_exe:
+        time.sleep(1.0)
+        return
+    for _ in range(10):
+        res = subprocess.run(
+            [sc_exe, 'query', SERVICE_NAME],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            universal_newlines=True,
+        )
+        if res.returncode != 0 or 'STOPPED' in res.stdout:
+            return
+        time.sleep(0.5)
+
+
+def remove_service() -> None:
     """Stops and removes the NSSM service or scheduled task."""
-    if shutil.which('nssm'):
+    nssm_exe = _get_nssm_exe()
+    if nssm_exe:
         print('Using NSSM to remove the service...')
-        subprocess.run(['nssm', 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([nssm_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _wait_for_service_stop()
         subprocess.run(
-            ['nssm', 'remove', SERVICE_NAME, 'confirm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            [nssm_exe, 'remove', SERVICE_NAME, 'confirm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         print('Service removed.')
     else:
         print('Attempting to remove scheduled task...')
-        cmd = f'schtasks /delete /tn "{SERVICE_NAME}" /f'
-        subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        schtasks_exe = _find_trusted_tool('schtasks.exe') or 'schtasks'
+        subprocess.run(
+            [schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        subprocess.run(
+            [schtasks_exe, '/delete', '/tn', SERVICE_NAME, '/f'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
 
 
-def main():
+def main() -> None:
     # 1. Remove Service
     remove_service()
 
@@ -91,10 +168,11 @@ def main():
     success = remove_from_registry(EXE_NAME)
 
     # 3. Remove CLI shim
-    remove_shim()
+    if not remove_shim():
+        success = False
 
     # 4. Clean up Program Files directory
-    program_files = os.environ.get('PROGRAMFILES', 'C:\\Program Files')
+    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
     target_install_dir = os.path.join(program_files, 'migasfree-agent')
     if os.path.isdir(target_install_dir):
         try:
@@ -102,10 +180,9 @@ def main():
             print(f"Successfully removed '{target_install_dir}'.")
         except Exception as e:
             print(f'Warning: Failed to delete directory {target_install_dir}: {e}', file=sys.stderr)
+            success = False
 
-    if not success:
-        sys.exit(1)
-    sys.exit(0)
+    sys.exit(0 if success else 1)
 
 
 if __name__ == '__main__':

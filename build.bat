@@ -7,13 +7,17 @@ setlocal EnableDelayedExpansion
 set "PROJECT_ROOT=%~dp0"
 set "VERSION=%~1"
 if "%VERSION%"=="" (
-    for /f "tokens=2 delims==" %%I in ('findstr /b "version =" pyproject.toml') do (
+    for /f "tokens=2 delims==" %%I in ('findstr /r /c:"^version *=" pyproject.toml') do (
         set "VERSION=%%I"
         set "VERSION=!VERSION: =!"
         set "VERSION=!VERSION:"=!"
     )
 )
-if "%VERSION%"=="" set "VERSION=1.0.0"
+if "!VERSION:~0,1!"=="v" set "VERSION=!VERSION:~1!"
+if "%VERSION%"=="" (
+    echo ERROR: Could not determine version from pyproject.toml.
+    exit /b 1
+)
 
 set "WIN_DIR=packaging\windows"
 set "DIST_DIR=dist"
@@ -24,10 +28,8 @@ echo   Building Migasfree Agent v%VERSION%
 echo ========================================
 echo.
 
-REM Create dist directory
 if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
 
-REM Create build directory
 set "BUILD_DIR=%DIST_DIR%\migasfree-agent-%VERSION%"
 if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
 mkdir "%BUILD_DIR%"
@@ -48,7 +50,6 @@ copy /Y "README.md" "%BUILD_DIR%\" >nul
 copy /Y "LICENSE" "%BUILD_DIR%\" >nul 2>nul
 
 echo [4/4] Creating ZIP package...
-REM Check if PowerShell is available for compression
 where powershell >nul 2>&1
 if %errorlevel% equ 0 (
     set "ZIP_FILE=%DIST_DIR%\migasfree-agent-%VERSION%-windows.zip"

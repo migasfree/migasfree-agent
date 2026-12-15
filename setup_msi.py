@@ -3,13 +3,13 @@ import re
 from cx_Freeze import Executable, setup
 
 
-def get_version():
+def get_version() -> str:
     with open('pyproject.toml', encoding='utf-8') as f:
         content = f.read()
-    match = re.search(r'version\s*=\s*"([^"]+)"', content)
-    if match:
-        return match.group(1)
-    return '1.3.0'
+    match = re.search(r'^version\s*=\s*"([^"]+)"', content, re.MULTILINE)
+    if not match:
+        raise RuntimeError('Could not determine version from pyproject.toml')
+    return match.group(1)
 
 
 build_exe_options = {

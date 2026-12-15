@@ -52,6 +52,6 @@ echo ==========================================
 echo.
 echo NOTE: Python dependencies were not removed.
 echo If you want to remove them, run:
-echo   pip uninstall requests websockets migasfree-client
+echo   pip uninstall requests websockets
 echo.
 pause

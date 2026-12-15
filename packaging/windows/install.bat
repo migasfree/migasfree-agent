@@ -38,11 +38,20 @@ echo       Python %PYTHON_VERSION% found.
 
 echo.
 echo [2/5] Installing Python dependencies...
-pip install --upgrade requests websockets migasfree-client
+pip install --upgrade "requests>=2.28.0" "websockets>=10.0"
 if %errorlevel% neq 0 (
     echo ERROR: Failed to install dependencies.
     pause
     exit /b 1
+)
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)"
+if %errorlevel% neq 0 (
+    pip install --upgrade dataclasses
+    if !errorlevel! neq 0 (
+        echo ERROR: Failed to install dataclasses backport for Python 3.6.
+        pause
+        exit /b 1
+    )
 )
 
 echo.
