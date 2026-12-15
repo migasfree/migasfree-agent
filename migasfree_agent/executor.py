@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 ALLOWED_COMMANDS = ['migasfree']
 COMMAND_EXEC_TIMEOUT = 1800
 MAX_CONCURRENT_COMMANDS = 10
+STREAM_READ_SIZE = 8192
 
 SendJsonFn = Callable[[dict], Coroutine[Any, Any, bool]]
 
@@ -31,6 +32,17 @@ class CommandExecutor:
         self._resolve_executable = resolve_executable
         self.active_commands = 0
 
+    def try_reserve_slot(self) -> bool:
+        """Synchronously reserves an execution slot before scheduling a background task."""
+        if self.active_commands >= MAX_CONCURRENT_COMMANDS:
+            return False
+        self.active_commands += 1
+        return True
+
+    def release_slot(self) -> None:
+        """Releases a previously reserved execution slot."""
+        self.active_commands = max(0, self.active_commands - 1)
+
     async def send_exec_error(self, exec_id: str, error_msg: str) -> None:
         """Sends an execution error message."""
         try:
@@ -41,6 +53,8 @@ class CommandExecutor:
                     'error': error_msg,
                 }
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f'Failed to send exec error: {e}')
 
@@ -57,49 +71,53 @@ class CommandExecutor:
                     process.kill()
                     await process.wait()
 
-    async def execute(self, message: dict) -> None:
+    async def execute(self, message: dict, slot_reserved: bool = False) -> None:
         """Handles remote command execution."""
-        command = message.get('command', '')
-        exec_id = message.get('exec_id')
-        client_cn = message.get('client_cn', 'unknown')
-
-        if not isinstance(command, str) or not command or not isinstance(exec_id, str) or not exec_id:
-            logger.error('Invalid execute_command message: missing command or exec_id')
+        if not slot_reserved and not self.try_reserve_slot():
+            exec_id = message.get('exec_id')
+            if isinstance(exec_id, str) and exec_id:
+                await self.send_exec_error(exec_id, 'Too many concurrent commands running')
             return
-
-        # Validate command is in whitelist
-        try:
-            command_parts = shlex.split(command)
-        except ValueError as e:
-            await self.send_exec_error(exec_id, f'Invalid command syntax: {e}')
-            return
-
-        if not command_parts:
-            await self.send_exec_error(exec_id, 'Empty command')
-            return
-
-        base_command = command_parts[0]
-        if base_command not in ALLOWED_COMMANDS:
-            error_msg = f'Command "{base_command}" not allowed. Allowed: {", ".join(ALLOWED_COMMANDS)}'
-            logger.warning(f'Rejected command from {client_cn}: {command}')
-            await self.send_exec_error(exec_id, error_msg)
-            return
-
-        # Dynamically resolve 'migasfree' to direct binary (never a .cmd/.bat shim)
-        if base_command == 'migasfree':
-            resolved_exec = self._resolve_executable()
-            if resolved_exec.lower().endswith(('.cmd', '.bat')):
-                error_msg = f'Refusing to execute batch wrapper "{resolved_exec}"; migasfree.exe is required.'
-                logger.error(error_msg)
-                await self.send_exec_error(exec_id, error_msg)
-                return
-            command_parts[0] = resolved_exec
-
-        logger.info(f'Executing command from {client_cn}: {" ".join(command_parts)}')
 
         process: Optional[asyncio.subprocess.Process] = None
-        self.active_commands += 1
         try:
+            command = message.get('command', '')
+            exec_id = message.get('exec_id')
+            client_cn = message.get('client_cn', 'unknown')
+
+            if not isinstance(command, str) or not command or not isinstance(exec_id, str) or not exec_id:
+                logger.error('Invalid execute_command message: missing command or exec_id')
+                return
+
+            try:
+                command_parts = shlex.split(command)
+            except ValueError as e:
+                await self.send_exec_error(exec_id, f'Invalid command syntax: {e}')
+                return
+
+            if not command_parts:
+                await self.send_exec_error(exec_id, 'Empty command')
+                return
+
+            base_command = command_parts[0]
+            if base_command not in ALLOWED_COMMANDS:
+                error_msg = f'Command "{base_command}" not allowed. Allowed: {", ".join(ALLOWED_COMMANDS)}'
+                logger.warning(f'Rejected command from {client_cn}: {command}')
+                await self.send_exec_error(exec_id, error_msg)
+                return
+
+            # Dynamically resolve 'migasfree' to direct binary (never a .cmd/.bat shim)
+            if base_command == 'migasfree':
+                resolved_exec = self._resolve_executable()
+                if resolved_exec.lower().endswith(('.cmd', '.bat')):
+                    error_msg = f'Refusing to execute batch wrapper "{resolved_exec}"; migasfree.exe is required.'
+                    logger.error(error_msg)
+                    await self.send_exec_error(exec_id, error_msg)
+                    return
+                command_parts[0] = resolved_exec
+
+            logger.info(f'Executing command from {client_cn}: {" ".join(command_parts)}')
+
             # Inherit current environment, then apply forced terminal/color/buffering defaults
             env = {
                 **{k: v for k, v in os.environ.items() if isinstance(v, str)},
@@ -109,8 +127,6 @@ class CommandExecutor:
                 'PYTHONUNBUFFERED': '1',
             }
 
-            # Execute command with streaming output (non-interactive)
-            # Use create_subprocess_exec to prevent shell injection
             process = await asyncio.create_subprocess_exec(
                 *command_parts,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -122,15 +138,15 @@ class CommandExecutor:
             async def stream_output(stream: asyncio.StreamReader, stream_type: str) -> None:
                 try:
                     while True:
-                        line = await stream.readline()
-                        if not line:
+                        chunk = await stream.read(STREAM_READ_SIZE)
+                        if not chunk:
                             break
                         sent = await self._send_ws_json(
                             {
                                 'type': 'exec_output',
                                 'exec_id': exec_id,
                                 'stream': stream_type,
-                                'data': line.decode('utf-8', errors='replace'),
+                                'data': chunk.decode('utf-8', errors='replace'),
                             }
                         )
                         if not sent:
@@ -153,28 +169,26 @@ class CommandExecutor:
                     await asyncio.gather(*tasks)
                 return int(await process.wait())
 
-            exit_code = await asyncio.wait_for(run_and_stream(), timeout=COMMAND_EXEC_TIMEOUT)
-
-            await self._send_ws_json(
-                {
-                    'type': 'exec_complete',
-                    'exec_id': exec_id,
-                    'exit_code': exit_code,
-                }
-            )
-
-            logger.info(f'Command completed with exit code {exit_code}: {command}')
-
-        except asyncio.TimeoutError:
-            logger.error(f'Command timed out after {COMMAND_EXEC_TIMEOUT}s: {command}')
-            await self.terminate_process(process)
-            await self.send_exec_error(exec_id, f'Command timed out after {COMMAND_EXEC_TIMEOUT}s')
-        except asyncio.CancelledError:
-            await self.terminate_process(process)
-            raise
-        except Exception as e:
-            logger.error(f'Error executing command: {e}')
-            await self.terminate_process(process)
-            await self.send_exec_error(exec_id, str(e))
+            try:
+                exit_code = await asyncio.wait_for(run_and_stream(), timeout=COMMAND_EXEC_TIMEOUT)
+                await self._send_ws_json(
+                    {
+                        'type': 'exec_complete',
+                        'exec_id': exec_id,
+                        'exit_code': exit_code,
+                    }
+                )
+                logger.info(f'Command completed with exit code {exit_code}: {command}')
+            except asyncio.TimeoutError:
+                logger.error(f'Command timed out after {COMMAND_EXEC_TIMEOUT}s: {command}')
+                await self.terminate_process(process)
+                await self.send_exec_error(exec_id, f'Command timed out after {COMMAND_EXEC_TIMEOUT}s')
+            except asyncio.CancelledError:
+                await self.terminate_process(process)
+                raise
+            except Exception as e:
+                logger.error(f'Error executing command: {e}')
+                await self.terminate_process(process)
+                await self.send_exec_error(exec_id, str(e))
         finally:
-            self.active_commands = max(0, self.active_commands - 1)
+            self.release_slot()

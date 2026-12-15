@@ -126,7 +126,10 @@ class MultiProtocolAgent:
         self.services = services.copy() if services is not None else DEFAULT_SERVICES.copy()
         self.websocket: Optional[Any] = None  # websockets.WebSocketClientProtocol (no stubs)
         self.session = requests.Session()
-        adapter = StrictSSLCompatAdapter(verify_hostname=self.ssl_config.verify_hostname)
+        adapter = StrictSSLCompatAdapter(
+            verify_hostname=self.ssl_config.verify_hostname,
+            ca_file=self.ssl_config.ca_file if self.ssl_config.ca_enabled else None,
+        )
         self.session.mount('https://', adapter)
         self.background_tasks: Set[asyncio.Task] = set()
 
@@ -179,16 +182,21 @@ class MultiProtocolAgent:
         ws = self.websocket
         if ws is None:
             return False
-        await ws.send(json.dumps(payload))
-        return True
+        try:
+            await ws.send(json.dumps(payload))
+            return True
+        except websockets.ConnectionClosed:
+            logger.debug('WebSocket closed while sending message')
+            return False
 
     async def _register(self) -> None:
         """Registers the agent with the server via WebSocket."""
+        active_services = await self._tunnel_manager.get_active_services_async()
         message = {
             'type': 'register_agent',
             'id': self.agent_id,
             'name': f'{self.hostname} [CID-{self.agent_id}]',
-            'services': self._get_system_info()['services'],
+            'services': active_services,
             'mode': 'tcp_tunnel',
         }
         if await self._send_ws_json(message):
@@ -289,17 +297,19 @@ class MultiProtocolAgent:
                 msg_type = message.get('type')
                 handler = handlers.get(msg_type) if isinstance(msg_type, str) else None
                 if handler:
-                    # Execute long-running commands in background to not block other messages
+                    # Reserve command concurrency slot synchronously before scheduling background task
                     if msg_type in background_handlers:
-                        if self._active_commands >= MAX_CONCURRENT_COMMANDS:
+                        if not self._executor.try_reserve_slot():
                             exec_id = message.get('exec_id')
                             logger.warning(f'Max concurrent commands ({MAX_CONCURRENT_COMMANDS}) reached')
                             if isinstance(exec_id, str) and exec_id:
                                 await self._send_exec_error(exec_id, 'Too many concurrent commands running')
                             continue
-                        self._track_task(handler(message))
+                        self._track_task(self._executor.execute(message, slot_reserved=True))
                     else:
                         await handler(message)
+        except asyncio.CancelledError:
+            raise
         except websockets.ConnectionClosed:
             logger.warning('WebSocket connection closed')
         except Exception as e:
@@ -362,18 +372,29 @@ class MultiProtocolAgent:
                 kwargs['cert'] = (self.ssl_config.cert_file, self.ssl_config.key_file)
             if self.ssl_config.ca_enabled:
                 kwargs['verify'] = self.ssl_config.ca_file
-            elif self.ssl_config.verify_hostname:
-                kwargs['verify'] = True
             else:
-                kwargs['verify'] = False
+                kwargs['verify'] = True
             return self.session.post(f'{self.manager_url}/register', **kwargs)
 
         try:
             loop = get_running_loop()
             resp = await loop.run_in_executor(None, do_request)
             resp.raise_for_status()
-            return str(resp.json()['relay'])
-        except requests.RequestException as e:
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                raise ValueError('Manager response is not a JSON object')
+            relay_url = payload.get('relay')
+            if not isinstance(relay_url, str) or not relay_url:
+                raise ValueError('Manager response missing valid relay URL')
+            parsed_relay = urlparse(relay_url)
+            if parsed_relay.scheme not in ('ws', 'wss') or not parsed_relay.netloc:
+                raise ValueError(f'Invalid relay WebSocket URL: {relay_url}')
+            if parsed_relay.scheme == 'ws':
+                logger.warning('Relay URL uses unencrypted ws:// scheme; traffic is not TLS-protected.')
+            return relay_url
+        except asyncio.CancelledError:
+            raise
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
             logger.error(f'Manager error: {e}')
             return None
 
@@ -423,10 +444,10 @@ class MultiProtocolAgent:
 
                 async with self._connect_websocket(connect_kwargs, headers) as ws:
                     self.websocket = ws
-                    connected = True
-                    delay = RECONNECT_DELAY
                     logger.info('Connection established')
                     await self._register()
+                    connected = True
+                    delay = RECONNECT_DELAY
 
                     # Start periodic heartbeat task
                     heartbeat_task = asyncio.ensure_future(self._heartbeat_loop())
@@ -441,6 +462,9 @@ class MultiProtocolAgent:
                 logger.warning('Disconnected from Relay')
                 self.server_url = None
 
+            except asyncio.CancelledError:
+                await self._cleanup_session_resources()
+                raise
             except Exception as e:
                 logger.error(f'Connection error: {e}')
                 await self._cleanup_session_resources()
@@ -456,20 +480,24 @@ async def _async_main() -> None:
     """Asynchronous entry point."""
     config = load_migasfree_config()
 
-    server = config.get('server', 'localhost')
+    api_protocol = config.get('api_protocol') or 'https'
+    server = config.get('server') or 'localhost'
     if '://' not in server:
-        server = f'{config.get("api_protocol", "https")}://{server}'
+        server = f'{api_protocol}://{server}'
 
     parsed = urlparse(server)
     fqdn = parsed.hostname or 'localhost'
     port = parsed.port
-    protocol = parsed.scheme or config.get('api_protocol', 'https')
+    protocol = parsed.scheme or api_protocol
+
+    if protocol == 'http':
+        logger.warning('Manager URL uses unencrypted http:// scheme.')
 
     host_part = f'[{fqdn}]' if ':' in fqdn else fqdn
     port_str = f':{port}' if port else ''
     manager_url = f'{protocol}://{host_part}{port_str}/manager/v1/private/tunnel'
 
-    ca_file = config.get('ca_file', '')
+    ca_file = config.get('ca_file') or ''
     cert_file = ''
     key_file = ''
     if ca_file:
@@ -489,7 +517,7 @@ async def _async_main() -> None:
         logger.warning('mTLS client certificates not found; running without client certificate authentication.')
 
     agent_id = load_migasfree_cid()
-    project = config.get('project', 'migasfree')
+    project = config.get('project') or 'migasfree'
 
     agent = MultiProtocolAgent(
         manager_url=manager_url,
@@ -507,7 +535,11 @@ async def _async_main() -> None:
 def main() -> None:
     """Synchronous CLI entry point."""
     try:
-        if sys.version_info >= (3, 7):  # noqa: UP036
+        if sys.platform == 'win32' and sys.version_info < (3, 8) and hasattr(asyncio, 'ProactorEventLoop'):
+            loop = asyncio.ProactorEventLoop()  # type: ignore[attr-defined]
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(_async_main())
+        elif sys.version_info >= (3, 7):  # noqa: UP036
             asyncio.run(_async_main())
         else:
             loop = asyncio.get_event_loop()

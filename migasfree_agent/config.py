@@ -7,19 +7,35 @@ import shutil
 import subprocess
 import sys
 from contextlib import suppress
-from typing import Optional
+from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
 SUBPROCESS_TIMEOUT = 15
 
 
-def find_windows_migasfree_exe() -> Optional[str]:
-    """Resolves migasfree.exe directly on Windows without falling back to .cmd shims."""
-    exe_in_path = shutil.which('migasfree.exe')
-    if exe_in_path:
-        return exe_in_path
+def _trusted_system_roots() -> List[str]:
+    roots: List[str] = []
+    for env_key in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'SYSTEMROOT', 'WINDIR'):
+        val = os.environ.get(env_key)
+        if val:
+            roots.append(os.path.abspath(val))
+    return roots
 
+
+def _is_under_trusted_root(candidate_path: str) -> bool:
+    abs_dir = os.path.abspath(os.path.dirname(candidate_path))
+    for root in _trusted_system_roots():
+        try:
+            if os.path.commonpath([os.path.normcase(root), os.path.normcase(abs_dir)]) == os.path.normcase(root):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def find_windows_migasfree_exe() -> Optional[str]:
+    """Resolves migasfree.exe directly from trusted locations on Windows without .cmd shims."""
     if sys.platform == 'win32':
         with suppress(OSError, ImportError):
             import winreg
@@ -37,20 +53,29 @@ def find_windows_migasfree_exe() -> Optional[str]:
             if os.path.isfile(candidate):
                 return candidate
 
+    exe_in_path = shutil.which('migasfree.exe')
+    if exe_in_path and (not _trusted_system_roots() or _is_under_trusted_root(exe_in_path)):
+        return exe_in_path
+
     return None
 
 
 def get_migasfree_executable() -> str:
-    """Returns the executable path/name for migasfree CLI, preferring direct binaries over .cmd shims."""
+    """Returns the executable path/name for migasfree CLI, preferring trusted direct binaries."""
     if sys.platform != 'win32':
-        return 'migasfree'
+        for candidate in ('/usr/bin/migasfree', '/usr/local/bin/migasfree'):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return shutil.which('migasfree') or 'migasfree'
 
     exe_path = find_windows_migasfree_exe()
     if exe_path:
         return exe_path
 
     fallback = shutil.which('migasfree')
-    return fallback or 'migasfree'
+    if fallback and not fallback.lower().endswith(('.cmd', '.bat')):
+        return fallback
+    return 'migasfree'
 
 
 def load_migasfree_config() -> dict:

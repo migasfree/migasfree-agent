@@ -19,6 +19,7 @@ DEFAULT_SERVICES = {
 }
 PORT_CHECK_TIMEOUT = 0.5
 TUNNEL_CONNECT_TIMEOUT = 5.0
+TUNNEL_CLOSE_TIMEOUT = 2.0
 MAX_CONCURRENT_TUNNELS = 50
 TUNNEL_WRITE_QUEUE_SIZE = 256
 BUFFER_SIZE = 8192
@@ -42,7 +43,7 @@ class TunnelInfo:
 
 
 def is_port_open(port: int) -> bool:
-    """Checks if a port is open on localhost."""
+    """Checks synchronously if a port is open on localhost."""
     if port <= 0:
         return False
     with suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -51,9 +52,30 @@ def is_port_open(port: int) -> bool:
     return False
 
 
+async def is_port_open_async(port: int) -> bool:
+    """Checks asynchronously if a port is open on localhost without blocking the event loop."""
+    if port <= 0:
+        return False
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection('127.0.0.1', port),
+            timeout=PORT_CHECK_TIMEOUT,
+        )
+        with suppress(Exception):
+            writer.close()
+            if hasattr(writer, 'wait_closed'):
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return False
+
+
 def format_duration(seconds: float) -> str:
     """Formats duration in HH:MM:SS format."""
-    hours, remainder = divmod(seconds, 3600)
+    clamped = max(0.0, seconds)
+    hours, remainder = divmod(clamped, 3600)
     minutes, secs = divmod(remainder, 60)
     return f'{int(hours):02}:{int(minutes):02}:{int(secs):02}'
 
@@ -78,11 +100,23 @@ class TunnelManager:
         """Returns configured local TCP service names currently accepting connections."""
         return [name for name, port in self.services.items() if is_port_open(port)]
 
+    async def get_active_services_async(self) -> List[str]:
+        """Concurrently probes configured local TCP services without blocking the event loop."""
+        items = list(self.services.items())
+        if not items:
+            return []
+        results = await asyncio.gather(*(is_port_open_async(port) for _, port in items))
+        return [name for (name, _), open_ok in zip(items, results) if open_ok]
+
     async def notify_closed(self, tunnel_id: str) -> None:
         """Best-effort notification to the Relay that a tunnel is closed."""
         if self._is_ws_connected():
-            with suppress(Exception):
+            try:
                 await self._send_ws_json({'type': 'tunnel_closed', 'tunnel_id': tunnel_id})
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug(f'Failed to send tunnel_closed for {tunnel_id}: {e}')
 
     async def open_tunnel(
         self,
@@ -125,7 +159,7 @@ class TunnelManager:
                 writer=writer,
                 service=service,
                 port=port,
-                start_time=time.time(),
+                start_time=time.monotonic(),
                 client_cn=client_cn,
                 write_queue=write_queue,
             )
@@ -134,6 +168,8 @@ class TunnelManager:
                 self.forward_ws_to_service(tunnel_id, writer, write_queue, service)
             )
             self._track_task(self.forward_service_to_ws(tunnel_id, reader, service))
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f'Error connecting to local service {service}: {e}')
             if tunnel_id in self.tunnels:
@@ -143,7 +179,7 @@ class TunnelManager:
                     with suppress(Exception):
                         opened_writer.close()
                         if hasattr(opened_writer, 'wait_closed'):
-                            await opened_writer.wait_closed()
+                            await asyncio.wait_for(opened_writer.wait_closed(), timeout=TUNNEL_CLOSE_TIMEOUT)
                 await self.notify_closed(tunnel_id)
 
     async def forward_ws_to_service(
@@ -208,8 +244,13 @@ class TunnelManager:
             else:
                 tunnel.writer.write(data)
                 await tunnel.writer.drain()
+        except asyncio.CancelledError:
+            raise
         except asyncio.QueueFull:
             logger.error(f'Write queue full for tunnel {tunnel_id}; closing slow tunnel.')
+            await self.close_tunnel(tunnel_id)
+        except ValueError as e:
+            logger.warning(f'Invalid hex payload for tunnel {tunnel_id}: {e}')
             await self.close_tunnel(tunnel_id)
         except Exception as e:
             logger.error(f'Error writing to tunnel: {e}')
@@ -232,9 +273,9 @@ class TunnelManager:
             tunnel.writer.close()
             # wait_closed() is only supported in Python 3.7+
             if hasattr(tunnel.writer, 'wait_closed'):
-                await tunnel.writer.wait_closed()
+                await asyncio.wait_for(tunnel.writer.wait_closed(), timeout=TUNNEL_CLOSE_TIMEOUT)
 
-        duration_str = format_duration(time.time() - tunnel.start_time)
+        duration_str = format_duration(time.monotonic() - tunnel.start_time)
         client_str = f' (Client: {tunnel.client_cn})' if tunnel.client_cn else ''
         logger.info(f'Tunnel closed {tunnel.service.upper()}: {tunnel_id} (Duration: {duration_str}){client_str}')
 

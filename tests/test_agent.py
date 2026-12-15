@@ -90,13 +90,13 @@ class TestAgentExecution:
         agent.websocket = AsyncMock()
         mock_process = AsyncMock()
         mock_process.returncode = None
-        mock_process.stdout.readline.side_effect = [b'output line\n', b'']
-        mock_process.stderr.readline.side_effect = [b'err line\n', b'']
+        mock_process.stdout.read.side_effect = [b'output line\n', b'']
+        mock_process.stderr.read.side_effect = [b'err line\n', b'']
         mock_process.wait.return_value = 0
 
         with patch.dict(os.environ, {'TERM': 'dumb', 'PYTHONUNBUFFERED': '0'}, clear=False), patch(
-            'asyncio.create_subprocess_exec', return_value=mock_process
-        ) as mock_exec:
+            'migasfree_agent.agent.get_migasfree_executable', return_value='migasfree'
+        ), patch('asyncio.create_subprocess_exec', return_value=mock_process) as mock_exec:
             message = {'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 'unique-id'}
             await agent._handle_execute_command(message)
 
@@ -240,7 +240,16 @@ class TestAgentGeneral:
 
         agent.ssl_config.verify_hostname = False
         await agent._fetch_relay_assignment()
-        assert agent.session.post.call_args[1]['verify'] is False
+        assert agent.session.post.call_args[1]['verify'] is True
+
+        # Reject invalid relay URLs / null / missing key
+        for bad_payload in ({'relay': None}, {'relay': ''}, {'relay': 'https://not-ws/agent'}, {}):
+            mock_response.json.return_value = bad_payload
+            assert await agent._fetch_relay_assignment() is None
+
+        # Plaintext ws:// is permitted when explicitly returned
+        mock_response.json.return_value = {'relay': 'ws://relay.local/agent'}
+        assert await agent._fetch_relay_assignment() == 'ws://relay.local/agent'
 
         agent.session.post = MagicMock(side_effect=requests.RequestException('down'))
         assert await agent._fetch_relay_assignment() is None
@@ -528,16 +537,28 @@ class TestSSLConfig:
         ):
             SSLConfig(fqdn='srv', ca_file='/ca.pem', cert_file='/cert.pem', key_file='/key.pem')
 
-    def test_strict_ssl_compat_adapter(self):
+    def test_strict_ssl_compat_adapter(self, tmp_path):
+        ca_path = tmp_path / 'ca.pem'
+        ca_path.write_text('dummy', encoding='utf-8')
         mock_ctx = MagicMock()
         mock_ctx.verify_flags = 0xFFFF
         mock_ctx.check_hostname = True
-        adapter = StrictSSLCompatAdapter(verify_hostname=False)
-        with patch('ssl.create_default_context', return_value=mock_ctx):
+        with patch('ssl.SSLContext', return_value=mock_ctx):
+            adapter = StrictSSLCompatAdapter(verify_hostname=False, ca_file=str(ca_path))
             adapter.init_poolmanager(1, 1)
             assert adapter.poolmanager.connection_pool_kw['ssl_context'] is mock_ctx
             adapter.proxy_manager_for('https://proxy.local:8080')
         assert mock_ctx.check_hostname is False
+        mock_ctx.load_default_certs.assert_not_called()
+        mock_ctx.load_verify_locations.assert_called_with(cafile=str(ca_path))
+
+    def test_verify_hostname_false_without_ca_fails_closed(self):
+        with patch('os.path.isfile', return_value=False), pytest.raises(ValueError):
+            SSLConfig(fqdn='srv', ca_file='/missing/ca.pem', cert_file='', key_file='', verify_hostname=False)
+
+    def test_incomplete_mtls_pair_fails_closed(self):
+        with patch('os.path.isfile', side_effect=lambda p: p == '/cert.pem'), pytest.raises(FileNotFoundError):
+            SSLConfig(fqdn='srv', ca_file='/ca.pem', cert_file='/cert.pem', key_file='/missing_key.pem')
 
 
 class TestCLIConfigAndExecutable:
@@ -589,12 +610,14 @@ class TestCLIConfigAndExecutable:
         assert payloads[1] == {'type': 'tunnel_closed', 'tunnel_id': 't-fwd'}
 
     @mark_asyncio
-    async def test_async_main_builds_ipv6_url_and_passes_verify_hostname(self):
+    async def test_async_main_builds_ipv6_url_and_passes_verify_hostname(self, tmp_path):
+        ca_path = tmp_path / 'ca.pem'
+        ca_path.write_text('dummy', encoding='utf-8')
         fake_cfg = {
             'server': 'https://[2001:db8::1]:8443',
-            'ca_file': '/tmp/nonexistent/ca.pem',
+            'ca_file': str(ca_path),
             'verify_hostname': False,
-            'project': 'Demo',
+            'project': None,
         }
         created_agents = []
 
@@ -608,14 +631,73 @@ class TestCLIConfigAndExecutable:
             def close(self):
                 created_agents.append('closed')
 
+        mock_ctx = MagicMock()
+        mock_ctx.verify_flags = 0
+        with patch('migasfree_agent.agent.load_migasfree_config', return_value=fake_cfg), patch(
+            'migasfree_agent.agent.load_migasfree_cid', return_value=7
+        ), patch('ssl.SSLContext', return_value=mock_ctx), patch('migasfree_agent.agent.MultiProtocolAgent', FakeAgent):
+            await agent_mod._async_main()
+
+        assert created_agents[0]['manager_url'] == 'https://[2001:db8::1]:8443/manager/v1/private/tunnel'
+        assert created_agents[0]['ssl_config'].verify_hostname is False
+        assert created_agents[0]['project'] == 'migasfree'
+        assert created_agents[1] == 'closed'
+
+    @mark_asyncio
+    async def test_async_main_handles_null_server(self):
+        fake_cfg = {'server': None, 'api_protocol': 'http', 'ca_file': None}
+        captured = []
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                captured.append(kwargs)
+
+            async def connect(self):
+                return None
+
+            def close(self):
+                pass
+
         with patch('migasfree_agent.agent.load_migasfree_config', return_value=fake_cfg), patch(
             'migasfree_agent.agent.load_migasfree_cid', return_value=7
         ), patch('migasfree_agent.agent.MultiProtocolAgent', FakeAgent):
             await agent_mod._async_main()
 
-        assert created_agents[0]['manager_url'] == 'https://[2001:db8::1]:8443/manager/v1/private/tunnel'
-        assert created_agents[0]['ssl_config'].verify_hostname is False
-        assert created_agents[1] == 'closed'
+        assert captured[0]['manager_url'] == 'http://localhost/manager/v1/private/tunnel'
+
+    @mark_asyncio
+    async def test_register_and_burst_command_slot_reservation(self, agent):
+        agent.websocket = AsyncMock()
+        with patch.object(agent._tunnel_manager, 'get_active_services_async', AsyncMock(return_value=['ssh'])):
+            await agent._register()
+        reg_payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert reg_payload['type'] == 'register_agent'
+        assert reg_payload['services'] == ['ssh']
+
+        # Burst of MAX_CONCURRENT_COMMANDS + 1 execute_command messages reserves slots synchronously
+        class BurstWS:
+            def __init__(self, msgs):
+                self._msgs = msgs
+                self.send = AsyncMock()
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                for m in self._msgs:
+                    yield m
+
+        msgs = [
+            json.dumps({'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': f'e-{i}'})
+            for i in range(MAX_CONCURRENT_COMMANDS + 1)
+        ]
+        agent.websocket = BurstWS(msgs)
+        with patch.object(agent._executor, 'execute', AsyncMock()):
+            await agent._handle_messages()
+        assert agent._active_commands == MAX_CONCURRENT_COMMANDS
+        err_payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert err_payload['exec_id'] == f'e-{MAX_CONCURRENT_COMMANDS}'
+        assert 'Too many concurrent commands' in err_payload['error']
 
     def test_find_windows_migasfree_exe_programfiles_fallback(self, tmp_path):
         client_dir = tmp_path / 'migasfree-client'
@@ -639,14 +721,14 @@ class TestCLIConfigAndExecutable:
         mock_process = MagicMock()
         mock_process.returncode = None
 
-        async def slow_readline():
+        async def slow_read(_size):
             await asyncio.sleep(0.5)
             return b''
 
         mock_process.stdout = AsyncMock()
-        mock_process.stdout.readline = slow_readline
+        mock_process.stdout.read = slow_read
         mock_process.stderr = AsyncMock()
-        mock_process.stderr.readline = AsyncMock(return_value=b'')
+        mock_process.stderr.read = AsyncMock(return_value=b'')
         mock_process.wait = AsyncMock(side_effect=[asyncio.TimeoutError, -9])
         mock_process.terminate = MagicMock()
         mock_process.kill = MagicMock()
