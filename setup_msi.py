@@ -26,7 +26,7 @@ setup(
     },
     executables=[
         Executable(
-            'migasfree_agent/agent.py',
+            'migasfree_agent/__main__.py',
             target_name='migasfree-agent.exe',
             base='Console',
         )

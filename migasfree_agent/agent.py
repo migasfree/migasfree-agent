@@ -22,16 +22,26 @@ from urllib.parse import urlparse
 import requests
 import websockets
 
-from .compat import get_running_loop, to_bool
-from .config import (
+if __package__ in (None, ''):
+    _pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _pkg_parent not in sys.path:
+        sys.path.insert(0, _pkg_parent)
+
+from migasfree_agent.compat import get_running_loop, to_bool
+from migasfree_agent.config import (
     SUBPROCESS_TIMEOUT,
     get_migasfree_executable,
     load_migasfree_cid,
     load_migasfree_config,
 )
-from .executor import ALLOWED_COMMANDS, COMMAND_EXEC_TIMEOUT, MAX_CONCURRENT_COMMANDS, CommandExecutor
-from .ssl_config import SSLConfig, StrictSSLCompatAdapter
-from .tunnels import (
+from migasfree_agent.executor import (
+    ALLOWED_COMMANDS,
+    COMMAND_EXEC_TIMEOUT,
+    MAX_CONCURRENT_COMMANDS,
+    CommandExecutor,
+)
+from migasfree_agent.ssl_config import SSLConfig, StrictSSLCompatAdapter
+from migasfree_agent.tunnels import (
     BUFFER_SIZE,
     DEFAULT_SERVICES,
     MAX_CONCURRENT_TUNNELS,

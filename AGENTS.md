@@ -17,7 +17,7 @@
 Always use a virtual environment (e.g., `.venv`).
 
 - **Install Dependencies**: `pip install -e .[dev]`
-- **Run Agent (Local)**: `python migasfree_agent/agent.py`
+- **Run Agent (Local)**: `python -m migasfree_agent`
 - **Build Packages (Linux)**: `./build.sh`
 - **Build Package (Windows WPT)**: `python packaging/wpt/build_wpt.py`
 - **Lint Code**: `ruff check migasfree_agent/`

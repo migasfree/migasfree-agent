@@ -669,3 +669,20 @@ class TestCLIConfigAndExecutable:
             'asyncio.run', side_effect=KeyboardInterrupt
         ):
             main()
+
+    def test_direct_script_and_module_execution_import_cleanly(self):
+        """Both `python migasfree_agent/agent.py` and `python -m migasfree_agent` must resolve imports."""
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+        for args in ([sys.executable, 'migasfree_agent/agent.py'], [sys.executable, '-m', 'migasfree_agent']):
+            res = subprocess.run(
+                args,
+                cwd=repo_root,
+                env={**os.environ, 'PATH': ''},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=10,
+            )
+            assert 'ImportError' not in res.stderr
+            assert 'ModuleNotFoundError' not in res.stderr

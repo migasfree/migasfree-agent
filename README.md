@@ -63,7 +63,7 @@ To run the agent in development mode:
 
 ```bash
 pip install -e ".[dev]"
-python migasfree_agent/agent.py
+python -m migasfree_agent
 ```
 
 ## 📜 License
