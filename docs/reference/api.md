@@ -1,6 +1,6 @@
 # Reference: Python API & Protocol
 
-Detailed technical reference for the Migasfree Agent's internal APIs and WebSocket communication protocol (`migasfree_agent/agent.py`).
+Detailed technical reference for the Migasfree Agent's internal APIs and WebSocket communication protocol (`migasfree_agent/` package: `agent.py`, `ssl_config.py`, `tunnels.py`, `executor.py`, `config.py`, `compat.py`, re-exported from `migasfree_agent.agent`).
 
 ## 🐍 Python Logic (Agent Core)
 

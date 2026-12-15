@@ -33,13 +33,20 @@ if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
 set "BUILD_DIR=%DIST_DIR%\migasfree-agent-%VERSION%"
 if exist "%BUILD_DIR%" rmdir /s /q "%BUILD_DIR%"
 mkdir "%BUILD_DIR%"
+mkdir "%BUILD_DIR%\migasfree_agent"
 
-echo [1/4] Copying agent script...
-copy /Y "migasfree_agent\agent.py" "%BUILD_DIR%\migasfree-agent" >nul
+echo [1/4] Copying agent package and launcher...
+copy /Y "migasfree_agent\*.py" "%BUILD_DIR%\migasfree_agent\" >nul
 if %errorlevel% neq 0 (
-    echo ERROR: Failed to copy agent script.
+    echo ERROR: Failed to copy agent package files.
     exit /b 1
 )
+(
+echo from migasfree_agent.agent import main
+echo.
+echo if __name__ == '__main__':
+echo     main^(^)
+) > "%BUILD_DIR%\migasfree-agent"
 
 echo [2/4] Copying installation scripts...
 copy /Y "%WIN_DIR%\install.bat" "%BUILD_DIR%\" >nul

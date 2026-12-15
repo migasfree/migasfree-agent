@@ -59,10 +59,17 @@ echo [3/5] Creating installation directory...
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
 
 echo.
-echo [4/5] Copying agent script...
+echo [4/5] Copying agent package...
+if not exist "%INSTALL_DIR%\migasfree_agent" mkdir "%INSTALL_DIR%\migasfree_agent"
 copy /Y "%~dp0%AGENT_SCRIPT%" "%INSTALL_DIR%\%AGENT_SCRIPT%" >nul
 if %errorlevel% neq 0 (
-    echo ERROR: Failed to copy agent script.
+    echo ERROR: Failed to copy agent launcher.
+    pause
+    exit /b 1
+)
+copy /Y "%~dp0migasfree_agent\*.py" "%INSTALL_DIR%\migasfree_agent\" >nul
+if %errorlevel% neq 0 (
+    echo ERROR: Failed to copy agent package files.
     pause
     exit /b 1
 )

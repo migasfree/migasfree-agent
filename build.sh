@@ -16,6 +16,19 @@ DIST_DIR="dist"
 TMP_ROOT=$(mktemp -d)
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
+LAUNCHER_SCRIPT="$TMP_ROOT/migasfree-agent"
+cat <<'EOF' > "$LAUNCHER_SCRIPT"
+#!/usr/bin/python3
+import sys
+
+sys.path.insert(0, '/usr/share/migasfree-agent')
+from migasfree_agent.agent import main
+
+if __name__ == '__main__':
+    main()
+EOF
+chmod 755 "$LAUNCHER_SCRIPT"
+
 echo "Building version $VERSION..."
 mkdir -p "$DIST_DIR"
 
@@ -25,9 +38,10 @@ DEB_STAGE="$TMP_ROOT/deb"
 cp -a "$DEB_DIR" "$DEB_STAGE"
 sed -i "s/^Version: .*/Version: $VERSION/" "$DEB_STAGE/DEBIAN/control"
 chmod 755 "$DEB_STAGE/DEBIAN/postinst" "$DEB_STAGE/DEBIAN/prerm"
-mkdir -p "$DEB_STAGE/usr/bin"
-cp migasfree_agent/agent.py "$DEB_STAGE/usr/bin/migasfree-agent"
-chmod 755 "$DEB_STAGE/usr/bin/migasfree-agent"
+mkdir -p "$DEB_STAGE/usr/bin" "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent"
+cp "$LAUNCHER_SCRIPT" "$DEB_STAGE/usr/bin/migasfree-agent"
+cp migasfree_agent/*.py "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent/"
+chmod 644 "$DEB_STAGE/usr/share/migasfree-agent/migasfree_agent/"*.py
 dpkg-deb --root-owner-group --build "$DEB_STAGE" "$DIST_DIR"
 
 # --- BUILD RPM (in clean staging directory) ---
@@ -36,8 +50,9 @@ if command -v rpmbuild >/dev/null 2>&1; then
     RPM_STAGE="$TMP_ROOT/rpm"
     mkdir -p "$RPM_STAGE"/{SOURCES,BUILD,RPMS,SRPMS,tmp}
 
-    cp migasfree_agent/agent.py "$RPM_STAGE/SOURCES/migasfree-agent"
+    cp "$LAUNCHER_SCRIPT" "$RPM_STAGE/SOURCES/migasfree-agent"
     cp "$DEB_DIR/lib/systemd/system/migasfree-agent.service" "$RPM_STAGE/SOURCES/"
+    tar -czf "$RPM_STAGE/SOURCES/migasfree_agent.tar.gz" --exclude='__pycache__' --exclude='*.pyc' migasfree_agent
 
     rpmbuild --define "_topdir $RPM_STAGE" --define "_tmppath $RPM_STAGE/tmp" --define "version $VERSION" -bb "$PROJECT_ROOT/$RPM_DIR/SPECS/migasfree-agent.spec"
 

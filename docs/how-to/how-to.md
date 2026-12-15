@@ -44,11 +44,13 @@ install.bat
 
 If you prefer manual setup:
 
-1. **Copy the agent script**:
+1. **Copy the agent package and create a launcher**:
 
     ```cmd
-    mkdir "%PROGRAMDATA%\migasfree-agent"
-    copy migasfree_agent\agent.py "%PROGRAMDATA%\migasfree-agent\migasfree-agent"
+    mkdir "%PROGRAMDATA%\migasfree-agent\migasfree_agent"
+    copy migasfree_agent\*.py "%PROGRAMDATA%\migasfree-agent\migasfree_agent\"
+    echo from migasfree_agent.agent import main > "%PROGRAMDATA%\migasfree-agent\migasfree-agent"
+    echo main() >> "%PROGRAMDATA%\migasfree-agent\migasfree-agent"
     ```
 
 2. **Configure NSSM**:

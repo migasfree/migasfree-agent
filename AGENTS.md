@@ -34,8 +34,14 @@ Always use a virtual environment (e.g., `.venv`).
 
 ## 4. Architecture Standards
 
-- **`migasfree_agent/`**: Contains the main agent package.
-  - The logic is in `migasfree_agent/agent.py`.
+- **`migasfree_agent/`**: Contains the main agent package:
+  - `agent.py`: `MultiProtocolAgent` orchestrator, WebSocket loop, and CLI `main()` entrypoint.
+  - `ssl_config.py`: `SSLConfig` and `StrictSSLCompatAdapter` (TLS/mTLS and `Verify_Hostname`).
+  - `tunnels.py`: `TunnelInfo` and `TunnelManager` (reverse TCP tunneling and bounded queues).
+  - `executor.py`: `CommandExecutor` (`ALLOWED_COMMANDS` remote execution and streaming).
+  - `config.py`: `migasfree` CLI discovery (`conf --json`, `info id`, Windows `migasfree.exe`).
+  - `compat.py`: Python 3.6+ compatibility helpers.
+  - `__main__.py`: Module execution entrypoint (`python -m migasfree_agent`).
 - **`packaging/`**: Contains platform-specific service descriptors and installer scripts.
 - **`docs/`**: Architecture and API documentation.
 

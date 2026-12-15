@@ -1,6 +1,6 @@
 # Architecture: Deep Dive
 
-This document explains the internal design and lifecycle of the Migasfree Agent (`migasfree_agent/agent.py`). It's intended for developers and maintainers who want to understand how the agent bridges network boundaries using WebSocket tunneling while preserving strict Python 3.6+ compatibility alongside `migasfree-client`.
+This document explains the internal design and lifecycle of the Migasfree Agent (`migasfree_agent/` package, orchestrated via `migasfree_agent/agent.py`). It's intended for developers and maintainers who want to understand how the agent bridges network boundaries using WebSocket tunneling while preserving strict Python 3.6+ compatibility alongside `migasfree-client`.
 
 ## 🏗️ High-Level Component Model
 

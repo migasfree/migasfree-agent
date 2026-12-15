@@ -73,19 +73,26 @@ mark_asyncio = pytest.mark.asyncio
 
 
 class TestPython36Compatibility:
-    def test_no_python37_only_calls_in_agent(self):
-        """Ensure agent.py avoids Python 3.7+ APIs (asyncio.create_task, subprocess text=True)."""
-        with open(agent_mod.__file__, encoding='utf-8') as f:
-            tree = ast.parse(f.read())
+    def test_no_python37_only_calls_in_package(self):
+        """Ensure all modules in migasfree_agent avoid Python 3.7+ APIs (create_task, subprocess text=True)."""
+        package_dir = os.path.dirname(agent_mod.__file__)
+        for filename in sorted(os.listdir(package_dir)):
+            if not filename.endswith('.py'):
+                continue
+            filepath = os.path.join(package_dir, filename)
+            with open(filepath, encoding='utf-8') as f:
+                tree = ast.parse(f.read(), filename=filepath)
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Attribute) and node.func.attr == 'create_task':
-                    pytest.fail('asyncio.create_task is Python 3.7+; use asyncio.ensure_future()')
-                if isinstance(node.func, ast.Attribute) and node.func.attr == 'run':
-                    for kw in node.keywords:
-                        if kw.arg == 'text':
-                            pytest.fail('subprocess.run(..., text=True) is Python 3.7+; use universal_newlines=True')
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Attribute) and node.func.attr == 'create_task':
+                        pytest.fail(f'{filename}: asyncio.create_task is Python 3.7+; use asyncio.ensure_future()')
+                    if isinstance(node.func, ast.Attribute) and node.func.attr == 'run':
+                        for kw in node.keywords:
+                            if kw.arg == 'text':
+                                pytest.fail(
+                                    f'{filename}: subprocess.run(..., text=True) is Python 3.7+; use universal_newlines=True'
+                                )
 
     def test_main_entrypoint_is_synchronous(self):
         """pyproject.toml console script requires main() to be a synchronous function."""
