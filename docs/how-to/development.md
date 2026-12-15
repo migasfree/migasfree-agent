@@ -94,6 +94,11 @@ This generates:
 
 We follow [PEP 8](https://www.python.org/dev/peps/pep-0008/) with these preferences:
 
+- **Python 3.6+ Compatibility (Mandatory)**: `migasfree-agent` is deployed alongside `migasfree-client` on legacy managed systems, so all runtime code MUST remain strictly compatible with **Python 3.6+**. Because `ruff` (`target-version = "py37"`) and `mypy` (`python_version = "3.10"`) do not catch all 3.7+ APIs automatically, avoid features introduced in Python 3.7+:
+  - Use `asyncio.ensure_future()` instead of `asyncio.create_task()`.
+  - Use `subprocess.run(..., universal_newlines=True)` instead of `text=True`.
+  - Provide an `asyncio.get_event_loop().run_until_complete()` fallback for `asyncio.run()`.
+  - Rely on the `dataclasses` backport (`dataclasses;python_version<'3.7'`).
 - **Max line length**: 120 characters.
 - **Quotes**: Single quotes preferred.
 - **Async**: Use `async/await` syntax; handle `asyncio.CancelledError`.

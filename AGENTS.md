@@ -26,7 +26,7 @@ Always use a virtual environment (e.g., `.venv`).
 
 ## 3. Code Style & Conventions
 
-- **Compatibility**: Code MUST be compatible with **Python 3.6+**. Handle `dataclasses` backport and `asyncio` loop differences carefully.
+- **Compatibility**: Code MUST be strictly compatible with **Python 3.6+** because `migasfree-agent` accompanies `migasfree-client` on legacy managed systems. Handle `dataclasses` backport, `subprocess.run(..., universal_newlines=True)` (never `text=True`), and `asyncio` loop differences carefully.
 - **Linter/Formatter**: Ruff is authoritative.
 - **Quote Style**: Single quotes (`'`) are preferred.
 - **Async Patterns**: Use modern `asyncio` features but maintain fallback for Python 3.6 (e.g., `asyncio.get_event_loop().run_until_complete()` instead of `asyncio.run()`). For background tasks, use `asyncio.ensure_future()` instead of `asyncio.create_task()`, and always handle clean cancellation in `finally` blocks and `suppress(asyncio.CancelledError)`.
@@ -52,6 +52,6 @@ Apply the following generalist skills when needed:
 
 1. **Security (Command Injection)**: NEVER use `asyncio.create_subprocess_shell` with unvalidated user input. ALWAYS use `shlex.split()` and `asyncio.create_subprocess_exec` to prevent shell injection.
 2. **mTLS Integrity**: Do not bypass mTLS certificate verification. Always use the CA provided by `migasfree-client`.
-3. **Python 3.6 Support**: Maintain strict compatibility for legacy systems managed by Migasfree.
+3. **Python 3.6 Support**: Maintain strict Python 3.6+ compatibility because `migasfree-agent` goes hand-in-hand with `migasfree-client` on legacy systems managed by Migasfree.
 4. **Whitelist Enforcement**: The `ALLOWED_COMMANDS` list must be the only source of truth for remote execution.
 5. **No Placeholders**: Avoid hardcoded credentials or mock certificates; use the system's `migasfree.conf` discovery mechanism.

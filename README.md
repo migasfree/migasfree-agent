@@ -4,7 +4,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python 3.6+](https://img.shields.io/badge/python-3.6+-blue.svg)](https://www.python.org/downloads/)
 
-**Migasfree Agent** is a multi-protocol TCP tunnel agent designed for secure remote access (SSH, VNC, RDP) via WebSocket tunnels. It uses **mTLS** (Mutual TLS) for secure, authenticated communication with the Migasfree Manager and Relay infrastructure.
+**Migasfree Agent** is a multi-protocol TCP tunnel agent designed for secure remote access (SSH, VNC, RDP) via WebSocket tunnels. It uses **mTLS** (Mutual TLS) for secure, authenticated communication with the Migasfree Manager and Relay infrastructure, and maintains strict **Python 3.6+** compatibility to match `migasfree-client` on legacy managed systems.
 
 ## 🚀 Welcome to the Documentation
 

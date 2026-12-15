@@ -1,4 +1,9 @@
+import ast
 import asyncio
+import json
+import os
+import ssl
+import subprocess
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,18 +18,39 @@ class MockHTTPAdapter:
         pass
 
 
+class MockRequestError(Exception):
+    pass
+
+
 mock_requests = MagicMock()
+mock_requests.RequestException = MockRequestError
 mock_requests.adapters = MagicMock()
 mock_requests.adapters.HTTPAdapter = MockHTTPAdapter
 sys.modules['requests'] = mock_requests
 sys.modules['requests.adapters'] = mock_requests.adapters
 
-from migasfree_agent.agent import MultiProtocolAgent, SSLConfig  # noqa: E402
+import migasfree_agent.agent as agent_mod  # noqa: E402
+from migasfree_agent.agent import (  # noqa: E402
+    ALLOWED_COMMANDS,
+    MAX_CONCURRENT_COMMANDS,
+    MAX_CONCURRENT_TUNNELS,
+    MultiProtocolAgent,
+    SSLConfig,
+    StrictSSLCompatAdapter,
+    TunnelInfo,
+    _to_bool,
+    get_migasfree_executable,
+    load_migasfree_cid,
+    load_migasfree_config,
+    main,
+)
 
 
 @pytest.fixture
 def mock_ssl_config():
-    with patch('os.path.isfile', return_value=True):
+    mock_ctx = MagicMock()
+    mock_ctx.verify_flags = 0
+    with patch('os.path.isfile', return_value=True), patch('ssl.SSLContext', return_value=mock_ctx):
         return SSLConfig(
             fqdn='localhost',
             ca_file='/tmp/ca',
@@ -46,25 +72,57 @@ def agent(mock_ssl_config):
 mark_asyncio = pytest.mark.asyncio
 
 
+class TestPython36Compatibility:
+    def test_no_python37_only_calls_in_agent(self):
+        """Ensure agent.py avoids Python 3.7+ APIs (asyncio.create_task, subprocess text=True)."""
+        with open(agent_mod.__file__, encoding='utf-8') as f:
+            tree = ast.parse(f.read())
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr == 'create_task':
+                    pytest.fail('asyncio.create_task is Python 3.7+; use asyncio.ensure_future()')
+                if isinstance(node.func, ast.Attribute) and node.func.attr == 'run':
+                    for kw in node.keywords:
+                        if kw.arg == 'text':
+                            pytest.fail('subprocess.run(..., text=True) is Python 3.7+; use universal_newlines=True')
+
+    def test_main_entrypoint_is_synchronous(self):
+        """pyproject.toml console script requires main() to be a synchronous function."""
+        assert not asyncio.iscoroutinefunction(main)
+
+
 class TestAgentExecution:
     @mark_asyncio
     async def test_handle_execute_command_allowed(self, agent):
-        """Test that allowed commands can be executed."""
+        """Test that allowed commands can be executed and forced env vars take precedence."""
         agent.websocket = AsyncMock()
         mock_process = AsyncMock()
+        mock_process.returncode = None
         mock_process.stdout.readline.side_effect = [b'output line\n', b'']
-        mock_process.stderr.readline.return_value = b''
+        mock_process.stderr.readline.side_effect = [b'err line\n', b'']
         mock_process.wait.return_value = 0
 
-        with patch('asyncio.create_subprocess_exec', return_value=mock_process) as mock_exec:
+        with patch.dict(os.environ, {'TERM': 'dumb', 'PYTHONUNBUFFERED': '0'}, clear=False), patch(
+            'asyncio.create_subprocess_exec', return_value=mock_process
+        ) as mock_exec:
             message = {'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 'unique-id'}
             await agent._handle_execute_command(message)
 
-            # Ensure shlex.split was used (passed as separate args)
             mock_exec.assert_called_once()
             args = mock_exec.call_args[0]
             assert args[0] == 'migasfree'
             assert args[1] == 'sync'
+            env = mock_exec.call_args[1]['env']
+            assert env['TERM'] == 'xterm-256color'
+            assert env['FORCE_COLOR'] == '1'
+            assert env['CLICOLOR_FORCE'] == '1'
+            assert env['PYTHONUNBUFFERED'] == '1'
+
+        sent_payloads = [json.loads(c[0][0]) for c in agent.websocket.send.call_args_list]
+        assert any(p['type'] == 'exec_output' and p['stream'] == 'stdout' for p in sent_payloads)
+        assert any(p['type'] == 'exec_output' and p['stream'] == 'stderr' for p in sent_payloads)
+        assert sent_payloads[-1] == {'type': 'exec_complete', 'exec_id': 'unique-id', 'exit_code': 0}
 
     @mark_asyncio
     async def test_handle_execute_command_denied(self, agent):
@@ -76,7 +134,6 @@ class TestAgentExecution:
             await agent._handle_execute_command(message)
 
             mock_exec.assert_not_called()
-            # Should send exec_error message
             agent.websocket.send.assert_called()
             last_call = agent.websocket.send.call_args[0][0]
             assert 'not allowed' in last_call
@@ -87,11 +144,9 @@ class TestAgentExecution:
         agent.websocket = AsyncMock()
 
         with patch('asyncio.create_subprocess_exec') as mock_exec:
-            # Command that looks like allowed but has injection
             message = {'type': 'execute_command', 'command': 'migasfree; cat /etc/shadow', 'exec_id': 'id-3'}
             await agent._handle_execute_command(message)
 
-            # migasfree; is not the same as migasfree in the whitelist
             mock_exec.assert_not_called()
             agent.websocket.send.assert_called()
 
@@ -107,20 +162,61 @@ class TestAgentExecution:
         last_call = agent.websocket.send.call_args[0][0]
         assert 'Invalid command syntax' in last_call
 
+    @mark_asyncio
+    async def test_handle_execute_command_rejects_windows_cmd_shim(self, agent):
+        """Test that resolved .cmd/.bat wrappers are refused to avoid cmd.exe injection."""
+        agent.websocket = AsyncMock()
+
+        with patch(
+            'migasfree_agent.agent.get_migasfree_executable', return_value=r'C:\Program Files\wpt\migasfree.cmd'
+        ), patch('asyncio.create_subprocess_exec') as mock_exec:
+            message = {'type': 'execute_command', 'command': 'migasfree sync & calc.exe', 'exec_id': 'id-cmd'}
+            await agent._handle_execute_command(message)
+
+            mock_exec.assert_not_called()
+            payload = json.loads(agent.websocket.send.call_args[0][0])
+            assert payload['type'] == 'exec_error'
+            assert 'batch wrapper' in payload['error']
+
+    @mark_asyncio
+    async def test_handle_execute_command_missing_fields_and_empty(self, agent):
+        agent.websocket = AsyncMock()
+        await agent._handle_execute_command({'type': 'execute_command', 'command': '', 'exec_id': 'x'})
+        agent.websocket.send.assert_not_called()
+
+        await agent._handle_execute_command({'type': 'execute_command', 'command': '   ', 'exec_id': 'x'})
+        payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert payload['error'] == 'Empty command'
+
 
 class TestAgentGeneral:
     def test_init(self, agent):
         assert agent.agent_id == 123
         assert agent.project == 'TestProject'
         assert agent.hostname is not None
+        assert 'exec' not in agent.services
+        assert list(ALLOWED_COMMANDS) == ['migasfree']
+
+    def test_init_empty_services_preserved(self, mock_ssl_config):
+        custom_agent = MultiProtocolAgent(manager_url='http://localhost', ssl_config=mock_ssl_config, services={})
+        assert custom_agent.services == {}
+        assert isinstance(custom_agent.agent_id, str)
 
     def test_is_port_open(self, agent):
+        assert agent._is_port_open(0) is False
+        assert agent._is_port_open(-1) is False
         with patch('socket.socket') as mock_socket:
             mock_socket.return_value.__enter__.return_value.connect_ex.return_value = 0
             assert agent._is_port_open(22) is True
 
             mock_socket.return_value.__enter__.return_value.connect_ex.return_value = 1
             assert agent._is_port_open(22) is False
+
+    def test_format_duration_and_to_bool(self, agent):
+        assert agent._format_duration(3661) == '01:01:01'
+        assert _to_bool('false') is False
+        assert _to_bool('TRUE') is True
+        assert _to_bool(0) is False
 
     @mark_asyncio
     async def test_fetch_relay_assignment_success(self, agent):
@@ -129,19 +225,149 @@ class TestAgentGeneral:
         mock_response.json.return_value = {'relay': 'wss://relay.example/agent'}
         mock_response.raise_for_status = MagicMock()
 
-        # Mock the session post call
         agent.session.post = MagicMock(return_value=mock_response)
         relay_url = await agent._fetch_relay_assignment()
 
         assert relay_url == 'wss://relay.example/agent'
         agent.session.post.assert_called_once()
-        # Verify it uses certificates
         kwargs = agent.session.post.call_args[1]
-        assert 'cert' in kwargs
-        assert 'verify' in kwargs
+        assert kwargs['cert'] == ('/tmp/cert', '/tmp/key')
+        assert kwargs['verify'] == '/tmp/ca'
+
+    @mark_asyncio
+    async def test_fetch_relay_assignment_verify_modes_and_error(self, agent):
+        agent.ssl_config.ca_enabled = False
+        agent.ssl_config.client_cert_enabled = False
+        agent.ssl_config.verify_hostname = True
+        mock_response = MagicMock()
+        mock_response.json.return_value = {'relay': 'wss://relay.example/agent'}
+        agent.session.post = MagicMock(return_value=mock_response)
+
+        await agent._fetch_relay_assignment()
+        assert agent.session.post.call_args[1]['verify'] is True
+        assert 'cert' not in agent.session.post.call_args[1]
+
+        agent.ssl_config.verify_hostname = False
+        await agent._fetch_relay_assignment()
+        assert agent.session.post.call_args[1]['verify'] is False
+
+        agent.session.post = MagicMock(side_effect=MockRequestError('down'))
+        assert await agent._fetch_relay_assignment() is None
 
 
-class TestAgentHeartbeat:
+class TestAgentTunnelsAndMessages:
+    @mark_asyncio
+    async def test_handle_tcp_tunnel_rejects_invalid_and_duplicate(self, agent):
+        agent.websocket = AsyncMock()
+        await agent._handle_tcp_tunnel('', 'ssh')
+        agent.websocket.send.assert_not_called()
+
+        await agent._handle_tcp_tunnel('t1', 'exec')
+        payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert payload == {'type': 'tunnel_closed', 'tunnel_id': 't1'}
+
+        agent.tcp_tunnels['dup'] = TunnelInfo(
+            reader=MagicMock(), writer=MagicMock(), service='ssh', port=22, start_time=0.0
+        )
+        with patch('asyncio.open_connection') as mock_open:
+            await agent._handle_tcp_tunnel('dup', 'ssh')
+            mock_open.assert_not_called()
+
+    @mark_asyncio
+    async def test_handle_tcp_tunnel_max_limit(self, agent):
+        agent.websocket = AsyncMock()
+        for i in range(MAX_CONCURRENT_TUNNELS):
+            agent.tcp_tunnels[f't-{i}'] = TunnelInfo(
+                reader=MagicMock(), writer=MagicMock(), service='ssh', port=22, start_time=0.0
+            )
+        await agent._handle_tcp_tunnel('overflow', 'ssh')
+        payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert payload == {'type': 'tunnel_closed', 'tunnel_id': 'overflow'}
+
+    @mark_asyncio
+    async def test_handle_tcp_tunnel_open_and_cleanup_on_disconnect(self, agent):
+        agent.websocket = AsyncMock()
+        mock_reader = AsyncMock()
+        mock_reader.read.return_value = b''
+        mock_writer = MagicMock()
+        mock_writer.drain = AsyncMock()
+        mock_writer.wait_closed = AsyncMock()
+
+        with patch('asyncio.open_connection', AsyncMock(return_value=(mock_reader, mock_writer))):
+            await agent._handle_tcp_tunnel('tun-1', 'ssh', 'admin')
+            assert 'tun-1' in agent.tcp_tunnels
+            await agent._write_tcp_tunnel('tun-1', b'hello'.hex())
+            await asyncio.sleep(0)
+            await agent._cleanup_session_resources()
+
+        assert agent.websocket is None
+        assert agent.tcp_tunnels == {}
+        assert agent.background_tasks == set()
+        mock_writer.write.assert_called_with(b'hello')
+        mock_writer.close.assert_called()
+
+    @mark_asyncio
+    async def test_write_tcp_tunnel_queue_full_closes_slow_tunnel(self, agent):
+        agent.websocket = AsyncMock()
+        q = asyncio.Queue(maxsize=1)
+        q.put_nowait(b'x')
+        mock_writer = MagicMock()
+        mock_writer.wait_closed = AsyncMock()
+        agent.tcp_tunnels['slow'] = TunnelInfo(
+            reader=MagicMock(),
+            writer=mock_writer,
+            service='ssh',
+            port=22,
+            start_time=0.0,
+            write_queue=q,
+        )
+        await agent._write_tcp_tunnel('slow', b'yy'.hex())
+        assert 'slow' not in agent.tcp_tunnels
+
+    @mark_asyncio
+    async def test_handle_messages_ignores_malformed_and_dispatches_valid(self, agent):
+        class FakeWS:
+            def __init__(self, msgs):
+                self._msgs = msgs
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                for m in self._msgs:
+                    yield m
+
+        agent.websocket = FakeWS(
+            [
+                'not-json',
+                '["not-a-dict"]',
+                json.dumps({'type': 'close_tcp_tunnel', 'tunnel_id': None}),
+                json.dumps({'type': 'close_tcp_tunnel', 'tunnel_id': 't-ok'}),
+            ]
+        )
+        agent._close_tcp_tunnel = AsyncMock()
+        await agent._handle_messages()
+        agent._close_tcp_tunnel.assert_called_once_with('t-ok')
+
+    @mark_asyncio
+    async def test_handle_messages_enforces_max_concurrent_commands(self, agent):
+        class FakeWS:
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                yield json.dumps({'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 'e-full'})
+
+            send = AsyncMock()
+
+        agent.websocket = FakeWS()
+        agent._active_commands = MAX_CONCURRENT_COMMANDS
+        await agent._handle_messages()
+        payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert payload == {'type': 'exec_error', 'exec_id': 'e-full', 'error': 'Too many concurrent commands running'}
+
+
+class TestAgentHeartbeatAndReconnect:
     @mark_asyncio
     async def test_heartbeat_loop_runs_and_calls_register(self, agent):
         """Test that heartbeat loop periodically registers the agent."""
@@ -149,7 +375,6 @@ class TestAgentHeartbeat:
         agent.websocket.closed = False
         agent._register = AsyncMock()
 
-        # Mock asyncio.sleep to break the loop on the second iteration
         call_count = 0
 
         async def mock_sleep(seconds):
@@ -171,18 +396,58 @@ class TestAgentHeartbeat:
         agent.websocket.closed = True
         agent._register = AsyncMock()
 
-        # Since websocket is closed, loop should not sleep nor register
         with patch('asyncio.sleep', AsyncMock()) as mock_sleep:
             await agent._heartbeat_loop()
             mock_sleep.assert_not_called()
             agent._register.assert_not_called()
 
+    def test_connect_websocket_headers_compat_and_str_agent_id(self, agent):
+        agent.server_url = 'wss://relay.example/ws'
+        with patch('inspect.signature', side_effect=TypeError('no sig')), patch.object(
+            agent_mod.websockets, '__version__', '12.0', create=True
+        ), patch.object(agent_mod.websockets, 'connect') as mock_connect:
+            agent._connect_websocket(agent._build_connect_kwargs(), {'X-Agent-ID': str(agent.agent_id)})
+            assert 'extra_headers' in mock_connect.call_args[1]
+            assert 'additional_headers' not in mock_connect.call_args[1]
+            assert mock_connect.call_args[1]['ssl'] is agent.ssl_config.context
+
+        with patch('inspect.signature', side_effect=TypeError('no sig')), patch.object(
+            agent_mod.websockets, '__version__', '14.1', create=True
+        ), patch.object(agent_mod.websockets, 'connect') as mock_connect:
+            agent._connect_websocket(agent._build_connect_kwargs(), {'X-Agent-ID': str(agent.agent_id)})
+            assert 'additional_headers' in mock_connect.call_args[1]
+
+    @mark_asyncio
+    async def test_connect_sleeps_on_disconnect_no_spin_loop(self, agent):
+        class FakeCM:
+            async def __aenter__(self):
+                return AsyncMock()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        agent._fetch_relay_assignment = AsyncMock(return_value='wss://relay.example/ws')
+        agent._register = AsyncMock()
+        agent._handle_messages = AsyncMock()
+
+        sleep_calls = []
+
+        async def fake_sleep(delay):
+            sleep_calls.append(delay)
+            raise asyncio.CancelledError()
+
+        with patch.object(agent, '_connect_websocket', return_value=FakeCM()), patch(
+            'asyncio.sleep', side_effect=fake_sleep
+        ), pytest.raises(asyncio.CancelledError):
+            await agent.connect()
+
+        assert len(sleep_calls) == 1
+        assert sleep_calls[0] >= 5
+
 
 class TestSSLConfig:
     def test_mtls_loads_system_default_certs_and_custom_ca(self):
-        """mTLS context must load OS trust store alongside custom Migasfree CA."""
-        import ssl
-
+        """mTLS context must load OS trust store alongside custom Migasfree CA with hostname check on."""
         mock_ctx = MagicMock()
         mock_ctx.verify_flags = 0
 
@@ -195,6 +460,7 @@ class TestSSLConfig:
             )
 
         assert cfg.mtls_enabled is True
+        assert mock_ctx.check_hostname is True
         assert mock_ctx.verify_mode == ssl.CERT_REQUIRED
         mock_ctx.load_default_certs.assert_called_once_with(ssl.Purpose.SERVER_AUTH)
         mock_ctx.load_verify_locations.assert_called_once_with(
@@ -204,3 +470,137 @@ class TestSSLConfig:
             certfile='/var/migasfree-client/mtls/migasfree.example.org/cert.pem',
             keyfile='/var/migasfree-client/mtls/migasfree.example.org/key.pem',
         )
+
+    def test_verify_hostname_false_pins_only_custom_ca(self):
+        """When Verify_Hostname=False, do not trust OS default CAs; trust only Migasfree CA."""
+        mock_ctx = MagicMock()
+        mock_ctx.verify_flags = 0
+
+        with patch('os.path.isfile', return_value=True), patch('ssl.SSLContext', return_value=mock_ctx):
+            cfg = SSLConfig(
+                fqdn='internal.local',
+                ca_file='/ca.pem',
+                cert_file='/cert.pem',
+                key_file='/key.pem',
+                verify_hostname=False,
+            )
+
+        assert cfg.mtls_enabled is True
+        assert mock_ctx.check_hostname is False
+        assert mock_ctx.verify_mode == ssl.CERT_REQUIRED
+        mock_ctx.load_default_certs.assert_not_called()
+        mock_ctx.load_verify_locations.assert_called_once_with(cafile='/ca.pem')
+
+    def test_ca_without_client_certs_still_verifies_server(self):
+        mock_ctx = MagicMock()
+        mock_ctx.verify_flags = 0
+
+        def isfile_side_effect(path):
+            return path == '/ca.pem'
+
+        with patch('os.path.isfile', side_effect=isfile_side_effect), patch('ssl.SSLContext', return_value=mock_ctx):
+            cfg = SSLConfig(fqdn='srv', ca_file='/ca.pem', cert_file='/cert.pem', key_file='/key.pem')
+
+        assert cfg.ca_enabled is True
+        assert cfg.client_cert_enabled is False
+        assert cfg.mtls_enabled is False
+        assert mock_ctx.verify_mode == ssl.CERT_REQUIRED
+        mock_ctx.load_verify_locations.assert_called_once_with(cafile='/ca.pem')
+        mock_ctx.load_cert_chain.assert_not_called()
+
+    def test_corrupt_ca_fails_closed(self):
+        mock_ctx = MagicMock()
+        mock_ctx.verify_flags = 0
+        mock_ctx.load_verify_locations.side_effect = ssl.SSLError('bad pem')
+
+        with patch('os.path.isfile', return_value=True), patch('ssl.SSLContext', return_value=mock_ctx), pytest.raises(
+            ssl.SSLError
+        ):
+            SSLConfig(fqdn='srv', ca_file='/ca.pem', cert_file='/cert.pem', key_file='/key.pem')
+
+    def test_strict_ssl_compat_adapter(self):
+        mock_ctx = MagicMock()
+        mock_ctx.verify_flags = 0xFFFF
+        mock_ctx.check_hostname = True
+        adapter = StrictSSLCompatAdapter(verify_hostname=False)
+        with patch('ssl.create_default_context', return_value=mock_ctx):
+            ctx = adapter._build_ssl_context()
+        assert ctx.check_hostname is False
+
+
+class TestCLIConfigAndExecutable:
+    def test_get_migasfree_executable_windows_prefers_exe(self):
+        with patch.object(sys, 'platform', 'win32'), patch(
+            'shutil.which',
+            side_effect=lambda name: (
+                r'C:\Program Files\migasfree-client\migasfree.exe' if name == 'migasfree.exe' else None
+            ),
+        ):
+            assert get_migasfree_executable().endswith('migasfree.exe')
+
+    def test_load_migasfree_config_and_cid(self):
+        mock_res = MagicMock(stdout='{"server": "srv", "verify_hostname": false}')
+        with patch('subprocess.run', return_value=mock_res) as mock_run:
+            cfg = load_migasfree_config()
+            assert cfg['server'] == 'srv'
+            assert mock_run.call_args[1]['universal_newlines'] is True
+            assert 'text' not in mock_run.call_args[1]
+
+        mock_cid = MagicMock(stdout='42\n')
+        with patch(
+            'subprocess.run', side_effect=[subprocess.SubprocessError('perm'), mock_cid]
+        ) as mock_run, patch.object(sys, 'platform', 'linux'), patch('os.geteuid', return_value=1000, create=True):
+            assert load_migasfree_cid() == 42
+            assert mock_run.call_args_list[1][0][0][:2] == ['sudo', '-n']
+
+    @mark_asyncio
+    async def test_handle_tcp_tunnel_oserror_notifies_relay(self, agent):
+        agent.websocket = AsyncMock()
+        with patch('asyncio.open_connection', AsyncMock(side_effect=OSError('refused'))):
+            await agent._handle_tcp_tunnel('t-err', 'ssh')
+        payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert payload == {'type': 'tunnel_closed', 'tunnel_id': 't-err'}
+
+    @mark_asyncio
+    async def test_forward_service_to_ws_sends_hex_and_closes(self, agent):
+        agent.websocket = AsyncMock()
+        mock_reader = AsyncMock()
+        mock_reader.read.side_effect = [b'AB', b'']
+        mock_writer = MagicMock()
+        mock_writer.wait_closed = AsyncMock()
+        agent.tcp_tunnels['t-fwd'] = TunnelInfo(
+            reader=mock_reader, writer=mock_writer, service='ssh', port=22, start_time=0.0
+        )
+        await agent._forward_service_to_ws('t-fwd', mock_reader, 'ssh')
+        payloads = [json.loads(c[0][0]) for c in agent.websocket.send.call_args_list]
+        assert payloads[0] == {'type': 'tunnel_data', 'tunnel_id': 't-fwd', 'origin': 'agent', 'data': '4142'}
+        assert payloads[1] == {'type': 'tunnel_closed', 'tunnel_id': 't-fwd'}
+
+    @mark_asyncio
+    async def test_async_main_builds_ipv6_url_and_passes_verify_hostname(self):
+        fake_cfg = {
+            'server': 'https://[2001:db8::1]:8443',
+            'ca_file': '/tmp/nonexistent/ca.pem',
+            'verify_hostname': False,
+            'project': 'Demo',
+        }
+        created_agents = []
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                created_agents.append(kwargs)
+
+            async def connect(self):
+                return None
+
+            def close(self):
+                created_agents.append('closed')
+
+        with patch('migasfree_agent.agent.load_migasfree_config', return_value=fake_cfg), patch(
+            'migasfree_agent.agent.load_migasfree_cid', return_value=7
+        ), patch('migasfree_agent.agent.MultiProtocolAgent', FakeAgent):
+            await agent_mod._async_main()
+
+        assert created_agents[0]['manager_url'] == 'https://[2001:db8::1]:8443/manager/v1/private/tunnel'
+        assert created_agents[0]['ssl_config'].verify_hostname is False
+        assert created_agents[1] == 'closed'
