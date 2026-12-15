@@ -1,4 +1,4 @@
-%{!?version: %define version 1.4.1}
+%{!?version: %define version 1.5.0}
 Name:           migasfree-agent
 Version:        %{version}
 Release:        1%{?dist}
@@ -66,6 +66,9 @@ if [ -d /run/systemd/system ]; then
 fi
 
 %changelog
+* Tue Dec 15 2026 Alberto Gacías <alberto@migasfree.org> - 1.5.0-1
+- Modularize migasfree_agent package, harden TLS/mTLS (Verify_Hostname) and Windows execution, and improve concurrency/resilience
+
 * Mon Aug 10 2026 Alberto Gacías <alberto@migasfree.org> - 1.4.1-1
 - Enable systemd service upon package installation
 

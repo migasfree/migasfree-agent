@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-15
+
+### Added
+
+- **TLS Hostname Verification (`Verify_Hostname`)**: Reads `verify_hostname` from `migasfree --quiet conf --json` (default `True`), propagating it to both `SSLConfig` and `StrictSSLCompatAdapter`. When `Verify_Hostname=False`, OS public CAs are omitted and trust is pinned strictly to `ca_file`.
+- **Resilience & Backpressure**: Exponential backoff with jitter (`5s`–`60s`), per-tunnel bounded `asyncio.Queue` (`256`) eliminating head-of-line blocking, concurrency caps (`MAX_CONCURRENT_TUNNELS=50`, `MAX_CONCURRENT_COMMANDS=10`), and timeouts for tunnel connects, startup CLI calls, and remote commands.
+- **Module Execution Entrypoint**: Added `migasfree_agent/__main__.py` (`python -m migasfree_agent`) and synchronous `main()` wrapper for `[project.scripts]`.
+- **WPT Packaging Tests**: Added unit test suite (`tests/test_wpt_packaging.py`) covering WPT `install.py`/`remove.py` and expanded agent tests to 47 cases without global `sys.modules` mocks.
+
+### Changed
+
+- **Modular Package Structure**: Split `migasfree_agent/agent.py` into `compat.py`, `config.py`, `ssl_config.py`, `tunnels.py`, and `executor.py` while keeping backward-compatible re-exports.
+- **Packaging & CI**: Packaged the full `migasfree_agent/` directory under `/usr/share/migasfree-agent` in DEB/RPM builds with clean `mktemp -d` staging, removed unused `migasfree-client` Python dependency from `pyproject.toml`/CI, and standardized Windows distribution on WPT (`cx_Freeze`).
+- **Documentation & Tooling**: Aligned `prd/`, `docs/`, and `AGENTS.md` with the implementation, documented strict Python 3.6+ compatibility alongside `migasfree-client`, and updated `.pre-commit-config.yaml` Ruff hook to `v0.15.9`.
+
+### Fixed
+
+- **Security Hardening**: Decoupled server CA verification from client certificates, failed closed on unreadable/corrupt CA or certificate files, rejected `.cmd`/`.bat` wrappers during remote command execution on Windows, and fixed `os.environ` override ordering.
+- **Python 3.6+ Compatibility**: Replaced `asyncio.create_task()` and `subprocess.run(..., text=True)` with `asyncio.ensure_future()` and `universal_newlines=True`, adding an AST compatibility test across all package modules.
+- **Lifecycle & Protocol Edge Cases**: Cleaned up open tunnels, background tasks, and subprocesses on WebSocket disconnect; prevented zero-delay reconnect spin loops, malformed-JSON session drops, duplicate `tunnel_id` collisions, and `sudo` password-prompt hangs (`sudo -n`).
+- **WPT Installer Safety**: Removed `shell=True` and `PATH`-first binary lookups in WPT `install.py`/`remove.py`, moved NSSM logs to `%PROGRAMDATA%\migasfree-agent`, and added atomic file relocation with rollback.
+
+### Removed
+
+- Legacy Windows ZIP/batch installer (`build.bat`, `packaging/windows/install.bat`, `packaging/windows/uninstall.bat`) and the `build-windows` CI job in favor of `build-wpt.yml`.
+
 ## [1.4.1] - 2026-08-10
 
 ### Fixed
@@ -183,6 +209,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.5.0]: https://github.com/migasfree/migasfree-agent/compare/1.4.1...1.5.0
 [1.4.1]: https://github.com/migasfree/migasfree-agent/compare/1.4.0...1.4.1
 [1.4.0]: https://github.com/migasfree/migasfree-agent/compare/1.3.0...1.4.0
 [1.3.0]: https://github.com/migasfree/migasfree-agent/compare/1.2.0...1.3.0

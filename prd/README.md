@@ -1,6 +1,6 @@
 # Migasfree Agent — Product Requirements Document (PRD)
 
-> **Source of Truth:** [`migasfree_agent/`](../migasfree_agent/agent.py) (`1.4.1`)
+> **Source of Truth:** [`migasfree_agent/`](../migasfree_agent/agent.py) (`1.5.0`)
 
 ## 1. System Overview
 

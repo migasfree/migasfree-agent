@@ -40,7 +40,7 @@ Remote command executions (`execute_command`) and local socket tunneling require
 
 * **Symptom**: Certificate lookup fails or URLs have duplicate schemes when `Server` in `migasfree.conf` includes a protocol prefix (`https://migasfree.es`).
 * **Root Cause**: Raw string concatenation without `urlparse`.
-* **Resolution**: Fixed since `1.0.12` using `urllib.parse.urlparse` (with bracketed IPv6 host handling in `1.4.1+`). Ensure the agent is up to date.
+* **Resolution**: Fixed since `1.0.12` using `urllib.parse.urlparse` (with bracketed IPv6 host handling in `1.5.0+`). Ensure the agent is up to date.
 
 ### 3.2 Scenario B: Port Unavailable (`start_tcp_tunnel` Refused / Timeout)
 
