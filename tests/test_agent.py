@@ -8,29 +8,12 @@ import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import requests
+import websockets
+from websockets.protocol import State
 
-# Mock dependencies before importing the agent
-sys.modules['websockets'] = MagicMock()
-
-
-class MockHTTPAdapter:
-    def __init__(self, *args, **kwargs):
-        pass
-
-
-class MockRequestError(Exception):
-    pass
-
-
-mock_requests = MagicMock()
-mock_requests.RequestException = MockRequestError
-mock_requests.adapters = MagicMock()
-mock_requests.adapters.HTTPAdapter = MockHTTPAdapter
-sys.modules['requests'] = mock_requests
-sys.modules['requests.adapters'] = mock_requests.adapters
-
-import migasfree_agent.agent as agent_mod  # noqa: E402
-from migasfree_agent.agent import (  # noqa: E402
+import migasfree_agent.agent as agent_mod
+from migasfree_agent.agent import (
     ALLOWED_COMMANDS,
     MAX_CONCURRENT_COMMANDS,
     MAX_CONCURRENT_TUNNELS,
@@ -44,6 +27,7 @@ from migasfree_agent.agent import (  # noqa: E402
     load_migasfree_config,
     main,
 )
+from migasfree_agent.config import find_windows_migasfree_exe
 
 
 @pytest.fixture
@@ -258,7 +242,7 @@ class TestAgentGeneral:
         await agent._fetch_relay_assignment()
         assert agent.session.post.call_args[1]['verify'] is False
 
-        agent.session.post = MagicMock(side_effect=MockRequestError('down'))
+        agent.session.post = MagicMock(side_effect=requests.RequestException('down'))
         assert await agent._fetch_relay_assignment() is None
 
 
@@ -408,19 +392,38 @@ class TestAgentHeartbeatAndReconnect:
             mock_sleep.assert_not_called()
             agent._register.assert_not_called()
 
+    def test_ws_is_open_real_websockets_state(self, agent):
+        class StateWS:
+            def __init__(self, state):
+                self.state = state
+
+        agent.websocket = None
+        assert agent._ws_is_open() is False
+
+        agent.websocket = StateWS(State.OPEN)
+        assert agent._ws_is_open() is True
+
+        agent.websocket = StateWS(State.CLOSED)
+        assert agent._ws_is_open() is False
+
     def test_connect_websocket_headers_compat_and_str_agent_id(self, agent):
         agent.server_url = 'wss://relay.example/ws'
-        with patch('inspect.signature', side_effect=TypeError('no sig')), patch.object(
-            agent_mod.websockets, '__version__', '12.0', create=True
-        ), patch.object(agent_mod.websockets, 'connect') as mock_connect:
+        # Real inspect.signature check against installed websockets >= 14 via autospec=True
+        with patch.object(websockets, 'connect', autospec=True) as mock_connect:
             agent._connect_websocket(agent._build_connect_kwargs(), {'X-Agent-ID': str(agent.agent_id)})
-            assert 'extra_headers' in mock_connect.call_args[1]
-            assert 'additional_headers' not in mock_connect.call_args[1]
+            assert mock_connect.call_args[1]['additional_headers'] == {'X-Agent-ID': '123'}
             assert mock_connect.call_args[1]['ssl'] is agent.ssl_config.context
 
         with patch('inspect.signature', side_effect=TypeError('no sig')), patch.object(
-            agent_mod.websockets, '__version__', '14.1', create=True
-        ), patch.object(agent_mod.websockets, 'connect') as mock_connect:
+            websockets, '__version__', '12.0'
+        ), patch.object(websockets, 'connect') as mock_connect:
+            agent._connect_websocket(agent._build_connect_kwargs(), {'X-Agent-ID': str(agent.agent_id)})
+            assert 'extra_headers' in mock_connect.call_args[1]
+            assert 'additional_headers' not in mock_connect.call_args[1]
+
+        with patch('inspect.signature', side_effect=TypeError('no sig')), patch.object(
+            websockets, '__version__', '14.1'
+        ), patch.object(websockets, 'connect') as mock_connect:
             agent._connect_websocket(agent._build_connect_kwargs(), {'X-Agent-ID': str(agent.agent_id)})
             assert 'additional_headers' in mock_connect.call_args[1]
 
@@ -531,8 +534,10 @@ class TestSSLConfig:
         mock_ctx.check_hostname = True
         adapter = StrictSSLCompatAdapter(verify_hostname=False)
         with patch('ssl.create_default_context', return_value=mock_ctx):
-            ctx = adapter._build_ssl_context()
-        assert ctx.check_hostname is False
+            adapter.init_poolmanager(1, 1)
+            assert adapter.poolmanager.connection_pool_kw['ssl_context'] is mock_ctx
+            adapter.proxy_manager_for('https://proxy.local:8080')
+        assert mock_ctx.check_hostname is False
 
 
 class TestCLIConfigAndExecutable:
@@ -611,3 +616,56 @@ class TestCLIConfigAndExecutable:
         assert created_agents[0]['manager_url'] == 'https://[2001:db8::1]:8443/manager/v1/private/tunnel'
         assert created_agents[0]['ssl_config'].verify_hostname is False
         assert created_agents[1] == 'closed'
+
+    def test_find_windows_migasfree_exe_programfiles_fallback(self, tmp_path):
+        client_dir = tmp_path / 'migasfree-client'
+        client_dir.mkdir()
+        exe_path = client_dir / 'migasfree.exe'
+        exe_path.write_text('stub', encoding='utf-8')
+
+        with patch.object(sys, 'platform', 'linux'), patch('shutil.which', return_value=None), patch.dict(
+            os.environ, {'PROGRAMFILES': str(tmp_path), 'PROGRAMFILES(X86)': ''}, clear=False
+        ):
+            assert find_windows_migasfree_exe() == str(exe_path)
+
+    def test_load_migasfree_config_rejects_non_dict_json(self):
+        mock_res = MagicMock(stdout='["not", "a", "dict"]')
+        with patch('subprocess.run', return_value=mock_res), pytest.raises(RuntimeError):
+            load_migasfree_config()
+
+    @mark_asyncio
+    async def test_execute_command_timeout_terminates_and_kills_process(self, agent):
+        agent.websocket = AsyncMock()
+        mock_process = MagicMock()
+        mock_process.returncode = None
+
+        async def slow_readline():
+            await asyncio.sleep(0.5)
+            return b''
+
+        mock_process.stdout = AsyncMock()
+        mock_process.stdout.readline = slow_readline
+        mock_process.stderr = AsyncMock()
+        mock_process.stderr.readline = AsyncMock(return_value=b'')
+        mock_process.wait = AsyncMock(side_effect=[asyncio.TimeoutError, -9])
+        mock_process.terminate = MagicMock()
+        mock_process.kill = MagicMock()
+
+        with patch('asyncio.create_subprocess_exec', AsyncMock(return_value=mock_process)), patch(
+            'migasfree_agent.executor.COMMAND_EXEC_TIMEOUT', 0.01
+        ):
+            await agent._handle_execute_command(
+                {'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 't1'}
+            )
+
+        mock_process.terminate.assert_called_once()
+        mock_process.kill.assert_called_once()
+        payload = json.loads(agent.websocket.send.call_args[0][0])
+        assert payload['type'] == 'exec_error'
+        assert 'timed out' in payload['error']
+
+    def test_main_handles_keyboard_interrupt(self):
+        with patch('migasfree_agent.agent._async_main', MagicMock()), patch(
+            'asyncio.run', side_effect=KeyboardInterrupt
+        ):
+            main()
