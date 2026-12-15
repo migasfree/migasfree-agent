@@ -300,9 +300,6 @@ class TunnelManager:
         tunnel = self.tunnels.pop(tunnel_id)
 
         if tunnel.writer_task is not None and tunnel.writer_task is not current_task():
-            if tunnel.write_queue is not None:
-                with suppress(asyncio.QueueFull):
-                    tunnel.write_queue.put_nowait(None)
             tunnel.writer_task.cancel()
 
         await _close_stream_writer(tunnel.writer)

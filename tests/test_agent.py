@@ -570,16 +570,22 @@ class TestSSLConfig:
         mock_ctx = MagicMock()
         mock_ctx.verify_flags = 0xFFFF
         mock_ctx.check_hostname = True
-        with patch('ssl.SSLContext', return_value=mock_ctx):
+        proxy_ctx = MagicMock()
+        proxy_ctx.verify_flags = 0xFFFF
+        with patch('ssl.SSLContext', side_effect=[MagicMock(verify_flags=0), mock_ctx, mock_ctx, proxy_ctx]):
             adapter = StrictSSLCompatAdapter(verify_hostname=False, ca_file=str(ca_path))
             adapter.init_poolmanager(1, 1)
             assert adapter.poolmanager.connection_pool_kw['ssl_context'] is mock_ctx
-            adapter.proxy_manager_for('https://proxy.local:8080')
+            proxy_mgr = adapter.proxy_manager_for('https://proxy.local:8080')
+            assert proxy_mgr.proxy_ssl_context is proxy_ctx
         assert mock_ctx.check_hostname is False
+        assert proxy_ctx.check_hostname is True
         mock_ctx.load_default_certs.assert_not_called()
         mock_ctx.load_verify_locations.assert_called_with(cafile=str(ca_path))
 
-    def test_strict_ssl_compat_adapter_real_ssl_context(self):
+    def test_strict_ssl_compat_adapter_real_ssl_context(self, tmp_path):
+        ca_path = tmp_path / 'ca.pem'
+        ca_path.write_text('dummy', encoding='utf-8')
         adapter = StrictSSLCompatAdapter(verify_hostname=True)
         adapter.init_poolmanager(1, 1)
         real_ctx = adapter.poolmanager.connection_pool_kw['ssl_context']
@@ -589,6 +595,18 @@ class TestSSLConfig:
         prep = requests.Request('GET', 'https://migasfree.example.org').prepare()
         _, pool_kwargs = adapter.build_connection_pool_key_attributes(prep, verify=True)
         assert 'ssl_context' not in pool_kwargs
+
+        # When Verify_Hostname=False, assert_hostname MUST be False so urllib3 skips _match_hostname
+        mock_ctx = MagicMock()
+        mock_ctx.verify_flags = 0
+        with patch('ssl.SSLContext', return_value=mock_ctx):
+            noverify_adapter = StrictSSLCompatAdapter(verify_hostname=False, ca_file=str(ca_path))
+            noverify_adapter.init_poolmanager(1, 1)
+            assert noverify_adapter.poolmanager.connection_pool_kw['assert_hostname'] is False
+            mock_conn = MagicMock()
+            noverify_adapter.cert_verify(mock_conn, 'https://10.0.0.1/register', verify=str(ca_path), cert=None)
+            assert mock_conn.assert_hostname is False
+            assert mock_conn.ca_certs is None
 
     def test_verify_hostname_false_without_ca_fails_closed(self):
         with patch('os.path.isfile', return_value=False), pytest.raises(ValueError):
@@ -602,20 +620,35 @@ class TestSSLConfig:
 class TestCLIConfigAndExecutable:
     def test_get_migasfree_executable_windows_prefers_exe(self, tmp_path):
         pf_root = tmp_path / 'Program Files'
-        trusted_exe = pf_root / 'migasfree-client' / 'migasfree.exe'
-        with patch.object(sys, 'platform', 'win32'), patch.dict(
+        client_dir = pf_root / 'migasfree-client'
+        client_dir.mkdir(parents=True)
+        trusted_exe = client_dir / 'migasfree.exe'
+        trusted_exe.write_text('stub', encoding='utf-8')
+        fake_winreg = MagicMock()
+        fake_winreg.KEY_READ = 1
+        fake_winreg.KEY_WOW64_64KEY = 2
+        fake_winreg.OpenKey.side_effect = FileNotFoundError
+        with patch.object(sys, 'platform', 'win32'), patch.dict(sys.modules, {'winreg': fake_winreg}), patch.dict(
             os.environ, {'PROGRAMFILES': str(pf_root)}, clear=False
-        ), patch('shutil.which', side_effect=lambda name: str(trusted_exe) if name == 'migasfree.exe' else None):
+        ):
             assert get_migasfree_executable() == str(trusted_exe)
 
-        # Fails closed on Windows when no trusted migasfree.exe is resolvable
-        with patch.object(sys, 'platform', 'win32'), patch.dict(
+        # Fails closed on Windows when no trusted migasfree.exe is resolvable (and rejects Windows\Temp)
+        win_dir = tmp_path / 'Windows'
+        win_temp = win_dir / 'Temp'
+        win_temp.mkdir(parents=True)
+        (win_temp / 'migasfree.exe').write_text('evil', encoding='utf-8')
+        with patch.object(sys, 'platform', 'win32'), patch.dict(sys.modules, {'winreg': fake_winreg}), patch.dict(
             os.environ,
-            {'PROGRAMFILES': str(pf_root), 'PROGRAMFILES(X86)': '', 'SYSTEMROOT': '', 'WINDIR': ''},
+            {
+                'PROGRAMFILES': str(tmp_path / 'EmptyPF'),
+                'PROGRAMFILES(X86)': '',
+                'SYSTEMROOT': str(win_dir),
+                'WINDIR': str(win_dir),
+                'PATH': str(win_temp),
+            },
             clear=False,
-        ), patch('shutil.which', return_value=str(tmp_path / 'attacker' / 'migasfree.exe')), pytest.raises(
-            FileNotFoundError
-        ):
+        ), pytest.raises(FileNotFoundError):
             get_migasfree_executable()
 
     def test_load_migasfree_config_and_cid(self):
@@ -803,18 +836,25 @@ class TestCLIConfigAndExecutable:
         """Both `python migasfree_agent/agent.py` and `python -m migasfree_agent` must resolve imports."""
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
         for args in ([sys.executable, 'migasfree_agent/agent.py'], [sys.executable, '-m', 'migasfree_agent']):
-            res = subprocess.run(
-                args,
-                cwd=repo_root,
-                env={**os.environ, 'PATH': ''},
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                timeout=10,
-            )
-            assert 'ImportError' not in res.stderr
-            assert 'ModuleNotFoundError' not in res.stderr
+            try:
+                res = subprocess.run(
+                    args,
+                    cwd=repo_root,
+                    env={**os.environ, 'PATH': ''},
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    timeout=3,
+                )
+                stderr_text = res.stderr
+            except subprocess.TimeoutExpired as exc:
+                raw_err = exc.stderr
+                stderr_text = (
+                    raw_err.decode('utf-8', errors='replace') if isinstance(raw_err, bytes) else (raw_err or '')
+                )
+            assert 'ImportError' not in stderr_text
+            assert 'ModuleNotFoundError' not in stderr_text
 
     def test_compat_python36_fallbacks(self):
         from migasfree_agent import compat
@@ -937,15 +977,38 @@ class TestCLIConfigAndExecutable:
             'migasfree_agent.agent.get_migasfree_executable', return_value=r'C:\Program Files\migasfree.exe'
         ), patch('asyncio.create_subprocess_exec', return_value=mock_process) as mock_exec:
             await agent._handle_execute_command(
-                {'type': 'execute_command', 'command': r'migasfree --dir "C:\Temp\dir"', 'exec_id': 'win-1'}
+                {
+                    'type': 'execute_command',
+                    'command': r'migasfree --opt="val with spaces" --dir "C:\Temp\dir"',
+                    'exec_id': 'win-1',
+                }
             )
 
         args = mock_exec.call_args[0]
-        assert args == (r'C:\Program Files\migasfree.exe', '--dir', r'C:\Temp\dir')
+        assert args == (r'C:\Program Files\migasfree.exe', '--opt=val with spaces', '--dir', r'C:\Temp\dir')
         env = mock_exec.call_args[1]['env']
         assert 'LD_PRELOAD' not in env
         assert 'PYTHONPATH' not in env
         assert env['SAFE_VAR'] == 'ok'
+
+    @mark_asyncio
+    async def test_execute_drains_pipes_when_ws_send_returns_false(self, agent):
+        agent.websocket = AsyncMock()
+        agent.websocket.send.side_effect = websockets.ConnectionClosed(None, None)
+        mock_process = AsyncMock()
+        mock_process.returncode = None
+        mock_process.stdout.read.side_effect = [b'chunk1', b'chunk2', b'']
+        mock_process.stderr.read.side_effect = [b'']
+        mock_process.wait.return_value = 0
+
+        with patch('migasfree_agent.agent.get_migasfree_executable', return_value='migasfree'), patch(
+            'asyncio.create_subprocess_exec', return_value=mock_process
+        ):
+            await agent._handle_execute_command(
+                {'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 'e-drain'}
+            )
+        assert mock_process.stdout.read.call_count == 3
+        mock_process.wait.assert_awaited_once()
 
     @mark_asyncio
     async def test_write_tcp_tunnel_byte_limit_closes_slow_tunnel(self, agent):

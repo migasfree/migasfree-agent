@@ -16,10 +16,16 @@ SUBPROCESS_TIMEOUT = 15
 
 def _trusted_system_roots() -> List[str]:
     roots: List[str] = []
-    for env_key in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'SYSTEMROOT', 'WINDIR'):
+    for env_key in ('PROGRAMFILES', 'PROGRAMFILES(X86)'):
         val = os.environ.get(env_key)
         if val:
             roots.append(os.path.abspath(val))
+    for env_key in ('SYSTEMROOT', 'WINDIR'):
+        val = os.environ.get(env_key)
+        if val:
+            base = os.path.abspath(val)
+            roots.append(os.path.join(base, 'System32'))
+            roots.append(os.path.join(base, 'SysWOW64'))
     return roots
 
 
@@ -34,6 +40,18 @@ def _is_under_trusted_root(candidate_path: str) -> bool:
     return False
 
 
+def _which_no_cwd(exe_name: str) -> Optional[str]:
+    raw_path = os.environ.get('PATH', '')
+    clean_entries = [entry.strip().strip('"') for entry in raw_path.split(os.pathsep) if entry.strip() not in ('', '.')]
+    if sys.platform == 'win32':
+        for entry in clean_entries:
+            candidate = os.path.join(entry, exe_name)
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+    return shutil.which(exe_name, path=os.pathsep.join(clean_entries))
+
+
 def find_windows_migasfree_exe() -> Optional[str]:
     """Resolves migasfree.exe directly from trusted locations on Windows without .cmd shims."""
     if sys.platform == 'win32':
@@ -41,11 +59,12 @@ def find_windows_migasfree_exe() -> Optional[str]:
             import winreg
 
             app_paths_key = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\migasfree.exe'
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, app_paths_key) as key:
+            access = winreg.KEY_READ | getattr(winreg, 'KEY_WOW64_64KEY', 0)
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, app_paths_key, 0, access) as key:
                 value, _ = winreg.QueryValueEx(key, '')
                 if isinstance(value, str):
                     candidate_reg = os.path.expandvars(value.strip().strip('"'))
-                    if candidate_reg and os.path.isfile(candidate_reg):
+                    if candidate_reg and candidate_reg.lower().endswith('.exe') and os.path.isfile(candidate_reg):
                         return candidate_reg
 
     for env_key in ('PROGRAMFILES', 'PROGRAMFILES(X86)'):
@@ -56,7 +75,7 @@ def find_windows_migasfree_exe() -> Optional[str]:
                 return candidate
 
     roots = _trusted_system_roots()
-    exe_in_path = shutil.which('migasfree.exe')
+    exe_in_path = _which_no_cwd('migasfree.exe')
     if exe_in_path and roots and _is_under_trusted_root(exe_in_path):
         return exe_in_path
 
@@ -69,7 +88,7 @@ def get_migasfree_executable() -> str:
         for candidate in ('/usr/bin/migasfree', '/usr/local/bin/migasfree'):
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
                 return candidate
-        return shutil.which('migasfree') or 'migasfree'
+        return _which_no_cwd('migasfree') or 'migasfree'
 
     exe_path = find_windows_migasfree_exe()
     if exe_path:
@@ -88,6 +107,8 @@ def load_migasfree_config() -> dict:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
+            encoding='utf-8',
+            errors='replace',
             timeout=SUBPROCESS_TIMEOUT,
             check=True,
         )
@@ -102,7 +123,11 @@ def load_migasfree_config() -> dict:
 
 def load_migasfree_cid() -> int:
     """Invokes migasfree CLI to obtain the local computer ID (CID)."""
-    executable = get_migasfree_executable()
+    try:
+        executable = get_migasfree_executable()
+    except Exception as e:
+        raise RuntimeError(f'Failed to locate migasfree executable for CID discovery: {e}') from e
+
     commands = [
         [executable, '--quiet', 'info', 'id'],
     ]
@@ -118,6 +143,8 @@ def load_migasfree_cid() -> int:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 universal_newlines=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=SUBPROCESS_TIMEOUT,
                 check=True,
             )

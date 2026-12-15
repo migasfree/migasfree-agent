@@ -69,27 +69,56 @@ class StrictSSLCompatAdapter(requests.adapters.HTTPAdapter):
         *args: Any,
         verify_hostname: bool = True,
         ca_file: Optional[str] = None,
+        cert_file: Optional[str] = None,
+        key_file: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         self.verify_hostname = verify_hostname
         self.ca_file = ca_file or ''
+        self.cert_file = cert_file or ''
+        self.key_file = key_file or ''
         super().__init__(*args, **kwargs)
 
     def _build_ssl_context(self) -> ssl.SSLContext:
         ca_enabled = bool(self.ca_file and os.path.isfile(self.ca_file))
+        client_cert_enabled = bool(
+            self.cert_file and self.key_file and os.path.isfile(self.cert_file) and os.path.isfile(self.key_file)
+        )
         return build_tls_context(
             verify_hostname=self.verify_hostname,
             ca_file=self.ca_file,
             ca_enabled=ca_enabled,
+            cert_file=self.cert_file,
+            key_file=self.key_file,
+            client_cert_enabled=client_cert_enabled,
         )
 
     def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **kwargs: Any) -> Any:
         kwargs['ssl_context'] = self._build_ssl_context()
+        if not self.verify_hostname:
+            kwargs['assert_hostname'] = False
         return super().init_poolmanager(connections, maxsize, block=block, **kwargs)
 
     def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
         kwargs['ssl_context'] = self._build_ssl_context()
+        if not self.verify_hostname:
+            kwargs['assert_hostname'] = False
+        if proxy.lower().startswith('https://'):
+            kwargs.setdefault('proxy_ssl_context', build_tls_context(verify_hostname=True))
         return super().proxy_manager_for(proxy, **kwargs)
+
+    def cert_verify(self, conn: Any, url: str, verify: Any, cert: Any) -> None:
+        super().cert_verify(conn, url, verify, cert)
+        if not self.verify_hostname:
+            # urllib3 runs _match_hostname unless assert_hostname is explicitly False
+            conn.assert_hostname = False
+        # Avoid mutating the shared SSLContext per request when credentials were already loaded
+        if self.ca_file and verify == self.ca_file:
+            conn.ca_certs = None
+            conn.ca_cert_dir = None
+        if self.cert_file and self.key_file and cert == (self.cert_file, self.key_file):
+            conn.cert_file = None
+            conn.key_file = None
 
 
 class SSLConfig:

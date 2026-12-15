@@ -6,7 +6,7 @@
 
 ## 1. Overview
 
-In addition to reverse TCP tunneling, the Migasfree Agent supports asynchronous remote execution of whitelisted administrative commands (`migasfree`) with real-time `stdout`/`stderr` line streaming over WebSocket.
+In addition to reverse TCP tunneling, the Migasfree Agent supports asynchronous remote execution of whitelisted administrative commands (`migasfree`) with real-time UTF-8 chunk streaming from `stdout`/`stderr` over WebSocket.
 
 ```mermaid
 graph TD

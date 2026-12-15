@@ -80,7 +80,7 @@ Notifies the Relay that a tunnel was closed or failed to open.
 
 #### 2.1.4 `exec_output`
 
-Streams one decoded UTF-8 line from `stdout` or `stderr`.
+Streams incrementally decoded UTF-8 output chunks from `stdout` or `stderr` (`STREAM_READ_SIZE = 8192`).
 
 ```json
 {

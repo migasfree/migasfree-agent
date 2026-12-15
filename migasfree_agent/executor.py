@@ -5,9 +5,10 @@ import codecs
 import logging
 import os
 import shlex
+import signal
 import sys
 from contextlib import suppress
-from typing import Any, Callable, Coroutine, Optional
+from typing import Any, Callable, Coroutine, Dict, List, Optional
 
 from .config import get_migasfree_executable
 
@@ -21,6 +22,36 @@ STREAM_READ_SIZE = 8192
 _LOADER_ENV_VARS = frozenset({'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'PYTHONPATH', 'PYTHONHOME'})
 
 SendJsonFn = Callable[[dict], Coroutine[Any, Any, bool]]
+
+
+def _split_windows_command(command: str) -> List[str]:
+    """Splits a Windows command string preserving backslashes and embedded quoted substrings."""
+    parts: List[str] = []
+    current: List[str] = []
+    in_token = False
+    quote_char: Optional[str] = None
+    for ch in command:
+        if quote_char is None:
+            if ch.isspace():
+                if in_token:
+                    parts.append(''.join(current))
+                    current = []
+                    in_token = False
+            elif ch in ('"', "'"):
+                quote_char = ch
+                in_token = True
+            else:
+                current.append(ch)
+                in_token = True
+        elif ch == quote_char:
+            quote_char = None
+        else:
+            current.append(ch)
+    if quote_char is not None:
+        raise ValueError('No closing quotation')
+    if in_token:
+        parts.append(''.join(current))
+    return parts
 
 
 class CommandExecutor:
@@ -62,16 +93,32 @@ class CommandExecutor:
             logger.error(f'Failed to send exec error: {e}')
 
     async def terminate_process(self, process: Optional[asyncio.subprocess.Process]) -> None:
-        """Terminates or kills a running subprocess cleanly."""
+        """Terminates or kills a running subprocess (and its POSIX process group) cleanly."""
         if process is None or process.returncode is not None:
             return
+        pid = getattr(process, 'pid', None)
+        pgid: Optional[int] = (
+            pid if (sys.platform != 'win32' and isinstance(pid, int) and pid > 0 and hasattr(os, 'killpg')) else None
+        )
         with suppress(ProcessLookupError, PermissionError):
-            process.terminate()
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    process.terminate()
+            else:
+                process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=3.0)
             except asyncio.TimeoutError:
                 with suppress(ProcessLookupError, PermissionError):
-                    process.kill()
+                    if pgid is not None:
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            process.kill()
+                    else:
+                        process.kill()
                     await process.wait()
 
     async def execute(self, message: dict, slot_reserved: bool = False) -> None:
@@ -92,16 +139,14 @@ class CommandExecutor:
                 logger.error('Invalid execute_command message: missing command or exec_id')
                 return
 
-            posix_split = sys.platform != 'win32'
             try:
-                command_parts = shlex.split(command, posix=posix_split)
+                if sys.platform != 'win32':
+                    command_parts = shlex.split(command, posix=True)
+                else:
+                    command_parts = _split_windows_command(command)
             except ValueError as e:
                 await self.send_exec_error(exec_id, f'Invalid command syntax: {e}')
                 return
-            if not posix_split:
-                command_parts = [
-                    p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p for p in command_parts
-                ]
 
             if not command_parts:
                 await self.send_exec_error(exec_id, 'Empty command')
@@ -136,22 +181,26 @@ class CommandExecutor:
                     'PYTHONUNBUFFERED': '1',
                 }
 
-                process = await asyncio.create_subprocess_exec(
-                    *command_parts,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=env,
-                )
+                subproc_kwargs: Dict[str, Any] = {
+                    'stdin': asyncio.subprocess.DEVNULL,
+                    'stdout': asyncio.subprocess.PIPE,
+                    'stderr': asyncio.subprocess.PIPE,
+                    'env': env,
+                }
+                if sys.platform != 'win32':
+                    subproc_kwargs['start_new_session'] = True
+
+                process = await asyncio.create_subprocess_exec(*command_parts, **subproc_kwargs)
 
                 async def stream_output(stream: asyncio.StreamReader, stream_type: str) -> None:
                     decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+                    send_open = True
                     try:
                         while True:
                             chunk = await stream.read(STREAM_READ_SIZE)
                             if not chunk:
                                 tail = decoder.decode(b'', final=True)
-                                if tail:
+                                if tail and send_open:
                                     await self._send_ws_json(
                                         {
                                             'type': 'exec_output',
@@ -161,18 +210,17 @@ class CommandExecutor:
                                         }
                                     )
                                 break
-                            text = decoder.decode(chunk, final=False)
-                            if text:
-                                sent = await self._send_ws_json(
-                                    {
-                                        'type': 'exec_output',
-                                        'exec_id': exec_id,
-                                        'stream': stream_type,
-                                        'data': text,
-                                    }
-                                )
-                                if not sent:
-                                    break
+                            if send_open:
+                                text = decoder.decode(chunk, final=False)
+                                if text:
+                                    send_open = await self._send_ws_json(
+                                        {
+                                            'type': 'exec_output',
+                                            'exec_id': exec_id,
+                                            'stream': stream_type,
+                                            'data': text,
+                                        }
+                                    )
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:

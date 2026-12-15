@@ -51,37 +51,95 @@ class TestWPTInstallScript:
         ):
             assert wpt_install.get_wpt_bin_dir() == ''
 
-    def test_get_log_dir_uses_install_dir_and_rejects_symlink_or_missing_icacls(self, tmp_path):
-        install_dir = tmp_path / 'pf' / 'migasfree-agent'
-        install_dir.mkdir(parents=True)
-        log_dir = wpt_install._get_log_dir(str(install_dir))
-        assert log_dir == str(install_dir / 'logs')
+    def test_get_log_dir_uses_programdata_and_secures_owner_and_symlinks(self, tmp_path):
+        with patch.dict(os.environ, {'PROGRAMDATA': str(tmp_path)}, clear=False):
+            log_dir = wpt_install._get_log_dir()
+        assert log_dir == str(tmp_path / 'migasfree-agent' / 'logs')
         assert os.path.isdir(log_dir)
 
-        sym_install = tmp_path / 'sym_install'
-        sym_install.mkdir()
+        sym_pd = tmp_path / 'sym_pd'
+        sym_pd.mkdir()
         target_dir = tmp_path / 'target'
         target_dir.mkdir()
-        os.symlink(str(target_dir), str(sym_install / 'logs'))
-        with pytest.raises(RuntimeError):
-            wpt_install._get_log_dir(str(sym_install))
+        os.symlink(str(target_dir), str(sym_pd / 'migasfree-agent'))
+        with patch.dict(os.environ, {'PROGRAMDATA': str(sym_pd)}, clear=False), pytest.raises(RuntimeError):
+            wpt_install._get_log_dir()
 
-        win_install = tmp_path / 'win_install'
-        win_install.mkdir()
-        with patch.object(wpt_install.sys, 'platform', 'win32'), patch.object(
-            wpt_install, '_find_trusted_tool', return_value=r'C:\Windows\System32\icacls.exe'
-        ), patch('subprocess.run') as mock_run:
-            wpt_install._get_log_dir(str(win_install))
-        mock_run.assert_called_once()
-        cmd = mock_run.call_args[0][0]
-        assert '*S-1-5-18:(OI)(CI)F' in cmd
-        assert '*S-1-5-32-544:(OI)(CI)F' in cmd
+        win_pd = tmp_path / 'win_pd'
+        with patch.dict(os.environ, {'PROGRAMDATA': str(win_pd)}, clear=False), patch.object(
+            wpt_install.sys, 'platform', 'win32'
+        ), patch.object(wpt_install, '_find_trusted_tool', return_value=r'C:\Windows\System32\icacls.exe'), patch(
+            'subprocess.run'
+        ) as mock_run:
+            wpt_install._get_log_dir()
+        assert mock_run.call_count == 2
+        cmds = [c[0][0] for c in mock_run.call_args_list]
+        assert any('/setowner' in cmd and '*S-1-5-32-544' in cmd for cmd in cmds)
+        assert any('*S-1-5-18:(OI)(CI)F' in cmd and '*S-1-5-32-544:(OI)(CI)F' in cmd for cmd in cmds)
 
         # Fails closed on win32 when icacls.exe is missing
-        with patch.object(wpt_install.sys, 'platform', 'win32'), patch.object(
-            wpt_install, '_find_trusted_tool', return_value=None
-        ), pytest.raises(RuntimeError):
-            wpt_install._get_log_dir(str(win_install))
+        with patch.dict(os.environ, {'PROGRAMDATA': str(win_pd)}, clear=False), patch.object(
+            wpt_install.sys, 'platform', 'win32'
+        ), patch.object(wpt_install, '_find_trusted_tool', return_value=None), pytest.raises(RuntimeError):
+            wpt_install._get_log_dir()
+
+    def test_trusted_roots_excludes_bare_windows_temp(self, tmp_path):
+        win_root = tmp_path / 'Windows'
+        win_temp = win_root / 'Temp'
+        win_temp.mkdir(parents=True)
+        (win_temp / 'nssm.exe').write_text('evil', encoding='utf-8')
+        (win_root / 'System32').mkdir()
+
+        with patch.dict(
+            os.environ,
+            {
+                'PROGRAMFILES': '',
+                'PROGRAMFILES(X86)': '',
+                'SYSTEMROOT': str(win_root),
+                'WINDIR': str(win_root),
+                'PATH': str(win_temp),
+            },
+            clear=False,
+        ):
+            assert wpt_install._find_trusted_tool('nssm.exe') is None
+            assert wpt_remove._find_trusted_tool('nssm.exe') is None
+
+    def test_main_rolls_back_on_post_relocate_failure(self, tmp_path):
+        src_dir = tmp_path / 'src'
+        src_dir.mkdir()
+        (src_dir / 'migasfree-agent.exe').write_text('new', encoding='utf-8')
+        pf_dir = tmp_path / 'pf'
+        target_dir = pf_dir / 'migasfree-agent'
+        target_dir.mkdir(parents=True)
+        (target_dir / 'migasfree-agent.exe').write_text('old', encoding='utf-8')
+
+        with patch.dict(
+            os.environ, {'WPT_INSTALL_DIR': str(src_dir), 'PROGRAMFILES': str(pf_dir)}, clear=False
+        ), patch.object(wpt_install, 'stop_service'), patch.object(
+            wpt_install, 'register_in_app_paths', return_value=True
+        ), patch.object(wpt_install, 'create_shim', return_value=True), patch.object(
+            wpt_install, 'configure_service', return_value=False
+        ), pytest.raises(SystemExit) as exc:
+            wpt_install.main()
+        assert exc.value.code == 1
+        assert (target_dir / 'migasfree-agent.exe').read_text(encoding='utf-8') == 'old'
+        assert not (pf_dir / 'migasfree-agent.backup').exists()
+
+    def test_create_shim_and_update_pkg_list(self, tmp_path):
+        pf_dir = tmp_path / 'pf'
+        wpt_dir = pf_dir / 'wpt'
+        wpt_dir.mkdir(parents=True)
+        with patch.dict(os.environ, {'PROGRAMFILES': str(pf_dir)}, clear=False):
+            assert wpt_install.create_shim(r'C:\pf\migasfree-agent.exe') is True
+        assert 'migasfree-agent.exe' in (wpt_dir / wpt_install.SHIM_NAME).read_text(encoding='utf-8')
+
+        target = tmp_path / 'installed'
+        target.mkdir()
+        (target / 'a.exe').write_text('a', encoding='utf-8')
+        pkg_list = tmp_path / 'pkg.list'
+        with patch.dict(os.environ, {'WPT_PKG_LIST': str(pkg_list)}, clear=False):
+            wpt_install.update_pkg_list(str(target))
+        assert str(target / 'a.exe') in pkg_list.read_text(encoding='utf-8')
 
     def test_stop_service_ends_scheduled_task_on_upgrade(self):
         with patch.object(wpt_install.sys, 'platform', 'win32'), patch.object(
@@ -89,12 +147,17 @@ class TestWPTInstallScript:
         ), patch.object(
             wpt_install,
             '_find_trusted_tool',
-            side_effect=lambda name: r'C:\Windows\System32\schtasks.exe' if name == 'schtasks.exe' else None,
-        ), patch('subprocess.run', return_value=MagicMock(returncode=1)) as mock_run, patch('time.sleep'):
+            side_effect=lambda name: (
+                r'C:\Windows\System32\schtasks.exe'
+                if name == 'schtasks.exe'
+                else (r'C:\Windows\System32\tasklist.exe' if name == 'tasklist.exe' else None)
+            ),
+        ), patch('subprocess.run', return_value=MagicMock(returncode=0, stdout='INFO: No tasks')) as mock_run:
             wpt_install.stop_service()
 
         cmds = [c[0][0] for c in mock_run.call_args_list]
         assert [r'C:\Windows\System32\schtasks.exe', '/end', '/tn', wpt_install.SERVICE_NAME] in cmds
+        assert any('tasklist.exe' in cmd[0] for cmd in cmds)
 
     def test_configure_service_fails_closed_without_trusted_schtasks(self, tmp_path):
         with patch.object(wpt_install, '_get_nssm_exe', return_value=None), patch.object(
@@ -168,32 +231,44 @@ class TestWPTInstallScript:
             assert call[1].get('shell', False) is False
             assert call[1].get('check') is True
 
-    def test_configure_service_nssm_logs_in_install_dir(self, tmp_path):
-        install_dir = tmp_path / 'Program Files' / 'migasfree-agent'
-        install_dir.mkdir(parents=True)
-        with patch.object(wpt_install, '_get_nssm_exe', return_value=r'C:\Program Files\nssm\nssm.exe'), patch(
-            'subprocess.run'
-        ) as mock_run:
-            ok = wpt_install.configure_service(str(install_dir / 'migasfree-agent.exe'), str(install_dir))
+    def test_configure_service_nssm_logs_in_programdata(self, tmp_path):
+        with patch.object(wpt_install, '_get_nssm_exe', return_value=r'C:\Program Files\nssm\nssm.exe'), patch.dict(
+            os.environ, {'PROGRAMDATA': str(tmp_path)}, clear=False
+        ), patch('subprocess.run') as mock_run:
+            ok = wpt_install.configure_service(r'C:\Program Files\migasfree-agent\migasfree-agent.exe', str(tmp_path))
 
         assert ok is True
         cmds = [c[0][0] for c in mock_run.call_args_list]
         stdout_cmds = [cmd for cmd in cmds if 'AppStdout' in cmd]
         assert len(stdout_cmds) == 1
-        assert str(install_dir / 'logs' / 'agent.log') in stdout_cmds[0]
+        assert str(tmp_path / 'migasfree-agent' / 'logs' / 'agent.log') in stdout_cmds[0]
 
 
 class TestWPTRemoveScript:
     def test_remove_service_schtasks_no_shell_true(self):
         with patch.object(wpt_remove, '_get_nssm_exe', return_value=None), patch.object(
-            wpt_remove, '_find_trusted_tool', return_value=r'C:\Windows\System32\schtasks.exe'
-        ), patch('subprocess.run') as mock_run:
-            wpt_remove.remove_service()
+            wpt_remove,
+            '_find_trusted_tool',
+            side_effect=lambda name: r'C:\Windows\System32\schtasks.exe' if name == 'schtasks.exe' else None,
+        ), patch('subprocess.run', return_value=MagicMock(returncode=1)) as mock_run:
+            assert wpt_remove.remove_service() is True
 
         assert mock_run.call_count == 2
         for call in mock_run.call_args_list:
             assert isinstance(call[0][0], list)
             assert call[1].get('shell', False) is False
+
+    def test_remove_service_sc_fallback_when_nssm_missing(self):
+        with patch.object(wpt_remove, '_get_nssm_exe', return_value=None), patch.object(
+            wpt_remove,
+            '_find_trusted_tool',
+            side_effect=lambda name: r'C:\Windows\System32\sc.exe' if name == 'sc.exe' else None,
+        ), patch.object(wpt_remove, '_wait_for_service_stop'), patch(
+            'subprocess.run', return_value=MagicMock(returncode=0)
+        ) as mock_run:
+            assert wpt_remove.remove_service() is True
+        cmds = [c[0][0] for c in mock_run.call_args_list]
+        assert any('delete' in cmd for cmd in cmds)
 
     def test_remove_service_nssm_waits_for_stop(self):
         stopped_res = MagicMock(returncode=0, stdout='STATE : 1 STOPPED\n')

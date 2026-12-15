@@ -112,7 +112,7 @@ The resulting WPT package archive will be generated in `packaging\wpt\`.
 | **"Manager error: 401"** | Client certs | Check if `migasfree-client` is registered. |
 | **"Manager error: ..."** | Manager / client certs | Verify Manager reachability and check if `migasfree-client` is registered. |
 | **"Error connecting to local service vnc: ..."** | Local service | Ensure `vnc-server` is running and listening on `127.0.0.1:5900`. |
-| **"Missing migasfree.exe on Windows"** | Trusted install path | Ensure `migasfree.exe` is installed under `%PROGRAMFILES%\migasfree-client\migasfree.exe` or registered in `App Paths`. |
+| **"Trusted migasfree.exe executable not found on Windows"** | Trusted install path | Ensure `migasfree.exe` is installed under `%PROGRAMFILES%\migasfree-client\migasfree.exe` or registered in `App Paths`. |
 | **"TLS hostname verification failed"** | Internal self-signed cert | Set `Verify_Hostname = False` in `migasfree-client` (`migasfree conf --verify-hostname false`) so the agent pins strictly to `ca_file`. |
 | **"Refusing to execute batch wrapper"** | Windows `migasfree.cmd` | Ensure `migasfree.exe` is installed (`%PROGRAMFILES%\migasfree-client\migasfree.exe` or `App Paths`). |
 | **"Command completed with exit code 1: migasfree sync"** | Administrator privileges | Run manual commands from an **Elevated Command Prompt** or deploy as an **NSSM Windows Service**. |

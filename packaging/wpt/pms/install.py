@@ -15,10 +15,16 @@ SERVICE_NAME = 'migasfree-agent'
 
 def _trusted_system_roots() -> list:
     roots = []
-    for env_key in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'SYSTEMROOT', 'WINDIR'):
+    for env_key in ('PROGRAMFILES', 'PROGRAMFILES(X86)'):
         val = os.environ.get(env_key)
         if val:
             roots.append(os.path.abspath(val))
+    for env_key in ('SYSTEMROOT', 'WINDIR'):
+        val = os.environ.get(env_key)
+        if val:
+            base = os.path.abspath(val)
+            roots.append(os.path.join(base, 'System32'))
+            roots.append(os.path.join(base, 'SysWOW64'))
     return roots
 
 
@@ -33,6 +39,18 @@ def _is_under_trusted_root(candidate_dir: str) -> bool:
     return False
 
 
+def _which_no_cwd(exe_name: str) -> Optional[str]:
+    raw_path = os.environ.get('PATH', '')
+    clean_entries = [entry.strip().strip('"') for entry in raw_path.split(os.pathsep) if entry.strip() not in ('', '.')]
+    if sys.platform == 'win32':
+        for entry in clean_entries:
+            candidate = os.path.join(entry, exe_name)
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+    return shutil.which(exe_name, path=os.pathsep.join(clean_entries))
+
+
 def _find_trusted_tool(exe_name: str, extra_candidates: Optional[List[str]] = None) -> Optional[str]:
     """Resolves a system or Program Files executable without trusting arbitrary PATH directories."""
     for candidate in extra_candidates or []:
@@ -44,7 +62,7 @@ def _find_trusted_tool(exe_name: str, extra_candidates: Optional[List[str]] = No
     if os.path.isfile(system32_candidate):
         return system32_candidate
 
-    found = shutil.which(exe_name)
+    found = _which_no_cwd(exe_name)
     if found and _is_under_trusted_root(os.path.dirname(found)):
         return found
     return None
@@ -116,7 +134,7 @@ def create_shim(exe_path: str) -> bool:
         if os.path.exists(tmp_shim_path):
             with suppress(OSError):
                 os.remove(tmp_shim_path)
-        print(f'Warning: Failed to create shim at {shim_path}: {e}', file=sys.stderr)
+        print(f'Error: Failed to create shim at {shim_path}: {e}', file=sys.stderr)
         return False
 
 
@@ -132,33 +150,56 @@ def update_pkg_list(target_dir: str) -> None:
             files.append(os.path.join(root, item))
 
     tmp_pkg_list = f'{pkg_list}.tmp.{os.getpid()}'
-    with open(tmp_pkg_list, 'w', encoding='utf-8') as f:
-        for path in sorted(files):
-            f.write(f'{path}\n')
-    os.replace(tmp_pkg_list, pkg_list)
+    try:
+        with open(tmp_pkg_list, 'w', encoding='utf-8') as f:
+            for path in sorted(files):
+                f.write(f'{path}\n')
+        os.replace(tmp_pkg_list, pkg_list)
+    except Exception:
+        if os.path.exists(tmp_pkg_list):
+            with suppress(OSError):
+                os.remove(tmp_pkg_list)
+        raise
 
 
-def _get_log_dir(install_dir: str) -> str:
-    log_dir = os.path.join(install_dir, 'logs')
-    if os.path.islink(log_dir):
-        raise RuntimeError(f"Refusing symlink/reparse log directory: '{log_dir}'")
+def _get_log_dir() -> str:
+    program_data = os.environ.get('PROGRAMDATA', r'C:\ProgramData')
+    base_dir = os.path.join(program_data, 'migasfree-agent')
+    log_dir = os.path.join(base_dir, 'logs')
+    for d in (base_dir, log_dir):
+        if os.path.islink(d):
+            raise RuntimeError(f"Refusing symlink/reparse log directory: '{d}'")
     os.makedirs(log_dir, mode=0o700, exist_ok=True)
-    if os.path.islink(log_dir):
-        raise RuntimeError(f"Refusing symlink/reparse log directory: '{log_dir}'")
+    for d in (base_dir, log_dir):
+        if os.path.islink(d):
+            raise RuntimeError(f"Refusing symlink/reparse log directory: '{d}'")
+
+    log_file = os.path.join(log_dir, 'agent.log')
+    if os.path.islink(log_file):
+        raise RuntimeError(f"Refusing symlink/reparse log file: '{log_file}'")
 
     if sys.platform == 'win32':
         icacls_exe = _find_trusted_tool('icacls.exe')
         if not icacls_exe:
-            raise RuntimeError('Could not locate trusted icacls.exe to restrict log directory permissions.')
+            raise RuntimeError('Could not locate trusted icacls.exe to secure log directory permissions.')
         try:
+            # Reassign ownership to Builtin Administrators first to neutralize ProgramData pre-creation
+            subprocess.run(
+                [icacls_exe, base_dir, '/setowner', '*S-1-5-32-544', '/t', '/c'],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+            )
             subprocess.run(
                 [
                     icacls_exe,
-                    log_dir,
+                    base_dir,
                     '/inheritance:r',
                     '/grant:r',
                     '*S-1-5-18:(OI)(CI)F',
                     '*S-1-5-32-544:(OI)(CI)F',
+                    '/t',
                 ],
                 check=True,
                 stdout=subprocess.DEVNULL,
@@ -166,8 +207,22 @@ def _get_log_dir(install_dir: str) -> str:
                 universal_newlines=True,
             )
         except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"Failed to restrict ACLs on '{log_dir}': {e.stderr or e}") from e
+            raise RuntimeError(f"Failed to lock owner/ACLs on '{base_dir}': {e.stderr or e}") from e
     return log_dir
+
+
+def _wait_service_deleted(sc_exe: Optional[str]) -> None:
+    if sys.platform != 'win32' or not sc_exe:
+        return
+    for _ in range(10):
+        res = subprocess.run(
+            [sc_exe, 'query', SERVICE_NAME],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode != 0:
+            return
+        time.sleep(0.5)
 
 
 def configure_service(exe_path: str, install_dir: str) -> bool:
@@ -175,13 +230,15 @@ def configure_service(exe_path: str, install_dir: str) -> bool:
     nssm_exe = _get_nssm_exe()
     if nssm_exe:
         print('Using NSSM to configure the service...')
+        sc_exe = _find_trusted_tool('sc.exe')
         subprocess.run([nssm_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(
             [nssm_exe, 'remove', SERVICE_NAME, 'confirm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
+        _wait_service_deleted(sc_exe)
 
         try:
-            log_file = os.path.join(_get_log_dir(install_dir), 'agent.log')
+            log_file = os.path.join(_get_log_dir(), 'agent.log')
             subprocess.run([nssm_exe, 'install', SERVICE_NAME, exe_path], check=True)
             subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'AppDirectory', install_dir], check=True)
             subprocess.run([nssm_exe, 'set', SERVICE_NAME, 'DisplayName', 'Migasfree Agent'], check=True)
@@ -242,8 +299,27 @@ def configure_service(exe_path: str, install_dir: str) -> bool:
         return False
 
 
+def _wait_for_process_exit() -> None:
+    if sys.platform != 'win32':
+        return
+    tasklist_exe = _find_trusted_tool('tasklist.exe')
+    if not tasklist_exe:
+        time.sleep(1.0)
+        return
+    for _ in range(10):
+        res = subprocess.run(
+            [tasklist_exe, '/FI', f'IMAGENAME eq {EXE_NAME}', '/NH'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            universal_newlines=True,
+        )
+        if EXE_NAME.lower() not in res.stdout.lower():
+            return
+        time.sleep(0.5)
+
+
 def stop_service() -> None:
-    """Stops the service if it exists and waits briefly for file locks to release."""
+    """Stops any running service or scheduled task and waits for process exit before relocation."""
     if sys.platform != 'win32':
         return
 
@@ -254,31 +330,28 @@ def stop_service() -> None:
     elif sc_exe:
         subprocess.run([sc_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    if sc_exe:
+        for _ in range(10):
+            res = subprocess.run(
+                [sc_exe, 'query', SERVICE_NAME],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                universal_newlines=True,
+            )
+            if res.returncode != 0 or 'STOPPED' in res.stdout:
+                break
+            time.sleep(0.5)
+
     schtasks_exe = _find_trusted_tool('schtasks.exe')
     if schtasks_exe:
         end_res = subprocess.run(
             [schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         if end_res.returncode == 0:
-            time.sleep(1.0)
-
-    if not sc_exe:
-        time.sleep(1.0)
-        return
-
-    for _ in range(10):
-        res = subprocess.run(
-            [sc_exe, 'query', SERVICE_NAME],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            universal_newlines=True,
-        )
-        if res.returncode != 0 or 'STOPPED' in res.stdout:
-            return
-        time.sleep(0.5)
+            _wait_for_process_exit()
 
 
-def _relocate_files(wpt_install_dir: str, target_install_dir: str) -> None:
+def _relocate_files(wpt_install_dir: str, target_install_dir: str, keep_backup: bool = False) -> Optional[str]:
     """Atomically swaps files from wpt_install_dir into target_install_dir with rollback."""
     if not os.path.isdir(wpt_install_dir):
         raise RuntimeError(f"WPT_INSTALL_DIR does not exist: '{wpt_install_dir}'")
@@ -304,6 +377,9 @@ def _relocate_files(wpt_install_dir: str, target_install_dir: str) -> None:
             shutil.rmtree(staging_dir, ignore_errors=True)
         raise
 
+    if keep_backup:
+        return backup_dir if had_existing and os.path.exists(backup_dir) else None
+
     if os.path.exists(backup_dir):
         shutil.rmtree(backup_dir, ignore_errors=True)
 
@@ -313,6 +389,14 @@ def _relocate_files(wpt_install_dir: str, target_install_dir: str) -> None:
             os.remove(item_path)
         elif os.path.isdir(item_path):
             shutil.rmtree(item_path)
+    return None
+
+
+def _rollback_relocate(target_install_dir: str, backup_dir: Optional[str]) -> None:
+    if backup_dir and os.path.exists(backup_dir):
+        if os.path.exists(target_install_dir):
+            shutil.rmtree(target_install_dir, ignore_errors=True)
+        os.replace(backup_dir, target_install_dir)
 
 
 def main() -> None:
@@ -331,27 +415,34 @@ def main() -> None:
 
     print(f"[*] Relocating migasfree-agent files to '{target_install_dir}'...")
 
+    backup_dir: Optional[str] = None
     try:
-        _relocate_files(wpt_install_dir, target_install_dir)
-        print('[+] Files successfully relocated and managed cache cleared.')
+        backup_dir = _relocate_files(wpt_install_dir, target_install_dir, keep_backup=True)
+        print('[+] Files successfully relocated.')
     except Exception as e:
         print(f'Error relocating files: {e}', file=sys.stderr)
         sys.exit(1)
 
+    # 2. Register in App Paths, create CLI shim, configure service; rollback backup on failure
+    if not (
+        register_in_app_paths(target_exe_path, target_install_dir)
+        and create_shim(target_exe_path)
+        and configure_service(target_exe_path, target_install_dir)
+    ):
+        _rollback_relocate(target_install_dir, backup_dir)
+        sys.exit(1)
+
+    if backup_dir and os.path.exists(backup_dir):
+        shutil.rmtree(backup_dir, ignore_errors=True)
+    for item in os.listdir(wpt_install_dir):
+        item_path = os.path.join(wpt_install_dir, item)
+        if os.path.isfile(item_path) or os.path.islink(item_path):
+            os.remove(item_path)
+        elif os.path.isdir(item_path):
+            shutil.rmtree(item_path)
+
     # Update the WPT .list manifest with the actual installed paths
     update_pkg_list(target_install_dir)
-
-    # 2. Register in App Paths
-    if not register_in_app_paths(target_exe_path, target_install_dir):
-        sys.exit(1)
-
-    # 3. Create CLI shim
-    if not create_shim(target_exe_path):
-        sys.exit(1)
-
-    # 4. Configure Service
-    if not configure_service(target_exe_path, target_install_dir):
-        sys.exit(1)
 
     print('migasfree-agent installation completed successfully.')
     sys.exit(0)

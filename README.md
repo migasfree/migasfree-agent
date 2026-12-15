@@ -23,25 +23,25 @@ Following the **Diátaxis** framework, our documentation is organized into four 
 
 *Problem-oriented guides for common tasks.*
 
-- **[Platform Deployment](./docs/how-to/how-to.md#deploying-the-agent)**: Linux (Systemd) vs. Windows (NSSM).
+- **[Platform Deployment](./docs/how-to/how-to.md#-deploying-the-agent)**: Linux (Systemd) vs. Windows (NSSM).
 - **[Development Setup](./docs/how-to/development.md)**: Environment, testing (Pytest), and linting (Ruff).
-- **[Configuration](./docs/how-to/how-to.md#configuring-the-agent)**: Tailoring the agent for custom environments.
-- **[Building from Source](./docs/how-to/how-to.md#building-from-source)**: Packaging your own `.deb` or `.rpm`.
+- **[Configuration](./docs/how-to/how-to.md#-configuring-the-agent)**: Tailoring the agent for custom environments.
+- **[Building from Source](./docs/how-to/how-to.md#-building-from-source)**: Packaging your own `.deb` or `.rpm`.
 
 ### 📖 [Reference](./docs/reference/api.md)
 
 *Information-oriented technical facts.*
 
-- **[Python API](./docs/reference/api.md#python-logic-agent-core)**: Core classes and internal methods.
-- **[WebSocket Protocol](./docs/reference/api.md#websocket-protocol-reference)**: Payload structure and message types.
-- **[Default Constants](./docs/reference/api.md#static-configuration-constants)**: Intervals, timeouts, and whitelists.
+- **[Python API](./docs/reference/api.md#-python-logic-agent-core)**: Core classes and internal methods.
+- **[WebSocket Protocol](./docs/reference/api.md#-websocket-protocol-reference)**: Payload structure and message types.
+- **[Default Constants](./docs/reference/api.md#-static-configuration-constants)**: Intervals, timeouts, and whitelists.
 
 ### 🏗️ [Explanation](./docs/explanation/architecture.md)
 
 *Understanding-oriented conceptual overviews.*
 
 - **[Architecture](./docs/explanation/architecture.md)**: High-level design and Mermaid diagrams.
-- **[Deep Dive: Tunnels](./docs/explanation/architecture.md#lifecycle-and-flows)**: How bridges are established.
+- **[Deep Dive: Tunnels](./docs/explanation/architecture.md#-lifecycle-and-flows)**: How bridges are established.
 - **Security Posture**: mTLS, command whitelists, and subprocess safety.
 
 ---

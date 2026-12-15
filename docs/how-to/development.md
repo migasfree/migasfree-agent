@@ -59,7 +59,7 @@ The project version is centrally defined in `pyproject.toml`. This is the single
 - Linux packages (`.deb`, `.rpm`).
 - Windows WPT executable (`setup_msi.py` / `cx_Freeze`).
 
-To update the version, modify the `version` field in `[project]` section of `pyproject.toml` and `packaging/wpt/pms/metadata.json`.
+To update the version, modify the version in `pyproject.toml`, `packaging/wpt/pms/metadata.json`, `packaging/deb/DEBIAN/control`, and `packaging/rpm/SPECS/migasfree-agent.spec` (`%define version`).
 
 ### Generating Packages
 

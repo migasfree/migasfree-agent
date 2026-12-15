@@ -100,7 +100,7 @@ All messages are JSON-encoded text strings using `"type"` as the discriminator. 
 | `register_agent` | Hello / heartbeat frame | `id`, `name`, `services`, `mode` (`"tcp_tunnel"`) |
 | `tunnel_data` | Forwarded binary data | `tunnel_id`, `origin` (`"agent"`), `data` (hex) |
 | `tunnel_closed` | Bridge closed or rejected | `tunnel_id` |
-| `exec_output` | CLI `stdout`/`stderr` line | `exec_id`, `stream`, `data` |
+| `exec_output` | CLI `stdout`/`stderr` UTF-8 chunk | `exec_id`, `stream`, `data` |
 | `exec_complete` | Process finished | `exec_id`, `exit_code` |
 | `exec_error` | Execution validation/runtime error | `exec_id`, `error` |
 

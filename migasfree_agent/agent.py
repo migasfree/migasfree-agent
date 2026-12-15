@@ -129,6 +129,8 @@ class MultiProtocolAgent:
         adapter = StrictSSLCompatAdapter(
             verify_hostname=self.ssl_config.verify_hostname,
             ca_file=self.ssl_config.ca_file if self.ssl_config.ca_enabled else None,
+            cert_file=self.ssl_config.cert_file if self.ssl_config.client_cert_enabled else None,
+            key_file=self.ssl_config.key_file if self.ssl_config.client_cert_enabled else None,
         )
         self.session.mount('https://', adapter)
         self.background_tasks: Set[asyncio.Task] = set()
@@ -516,8 +518,10 @@ async def _async_main() -> None:
         key_file=key_file,
         verify_hostname=verify_hostname,
     )
-    if not ssl_config.mtls_enabled:
+    if not ssl_config.client_cert_enabled:
         logger.warning('mTLS client certificates not found; running without client certificate authentication.')
+    elif not ssl_config.ca_enabled:
+        logger.warning('Custom CA certificate not found; using OS trust store alongside client certificate.')
 
     agent_id = load_migasfree_cid()
     project = config.get('project') or 'migasfree'
