@@ -1,20 +1,16 @@
-name: Build WPT Package
+name: Build WPT Package (Manual)
 
 on:
-  push:
-    branches: [ main ]
-    tags:
-      - '*'
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test-before-wpt:
+  build-wpt:
+    name: Build WPT Package on Windows
     runs-on: windows-latest
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -25,65 +21,24 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install test dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+          pip install cx_Freeze
+          # Pin windows-package-tool to a verified commit for reproducible builds
+          pip install git+https://github.com/migasfree/windows-package-tool.git@7fc1365
 
       - name: Run Ruff & Tests
         run: |
           ruff check .
           pytest tests/
 
-  build-wpt:
-    name: Build WPT Package on Windows
-    needs: test-before-wpt
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install .
-          pip install cx_Freeze
-          # Pin windows-package-tool to a verified commit for reproducible builds
-          pip install git+https://github.com/migasfree/windows-package-tool.git@7fc1365
-
       - name: Build WPT Package
-        run: |
-          python packaging/wpt/build_wpt.py
+        run: python packaging/wpt/build_wpt.py
 
       - name: Upload WPT Artifact
         uses: actions/upload-artifact@v7
         with:
           name: migasfree-agent-wpt-package
           path: packaging/wpt/*.tar.gz
-
-  release-wpt:
-    name: Release WPT Package
-    needs: build-wpt
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download WPT Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: migasfree-agent-wpt-package
-          path: release-assets/
-
-      - name: Release WPT Package
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release-assets/*.tar.gz
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

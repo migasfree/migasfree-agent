@@ -32,10 +32,10 @@ jobs:
       run: ruff check .
 
     - name: Check formatting with Ruff
-      run: ruff format --check migasfree_agent/ tests/ packaging/ setup_msi.py
+      run: ruff format --check .
 
     - name: Type check with Mypy
-      run: mypy migasfree_agent/
+      run: mypy migasfree_agent/ packaging/wpt/
 
   test:
     needs: lint-and-type-check
@@ -70,6 +70,38 @@ jobs:
     steps:
     - uses: actions/checkout@v6
 
+    - name: Verify tag matches package metadata
+      if: startsWith(github.ref, 'refs/tags/')
+      run: |
+        TAG_VERSION=${GITHUB_REF#refs/tags/}
+        TAG_VERSION=${TAG_VERSION#v}
+        python3 - "$TAG_VERSION" <<'EOF'
+        import json
+        import re
+        import sys
+
+        tag_ver = sys.argv[1]
+        with open('pyproject.toml', encoding='utf-8') as f:
+            py_ver = re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.MULTILINE).group(1)
+        with open('packaging/wpt/pms/metadata.json', encoding='utf-8') as f:
+            wpt_ver = json.load(f)['version']
+        with open('packaging/deb/DEBIAN/control', encoding='utf-8') as f:
+            deb_ver = re.search(r'^Version:\s*(\S+)', f.read(), re.MULTILINE).group(1)
+        with open('packaging/rpm/SPECS/migasfree-agent.spec', encoding='utf-8') as f:
+            rpm_ver = re.search(r'%define\s+version\s+(\S+)', f.read()).group(1)
+
+        versions = {
+            'pyproject.toml': py_ver,
+            'metadata.json': wpt_ver,
+            'DEBIAN/control': deb_ver,
+            'migasfree-agent.spec': rpm_ver,
+        }
+        mismatches = {k: v for k, v in versions.items() if v != tag_ver}
+        if mismatches:
+            raise SystemExit(f'Tag {tag_ver} does not match metadata: {mismatches}')
+        print(f'All package metadata verified at version {tag_ver}')
+        EOF
+
     - name: Install build tools
       run: |
         sudo apt-get update
@@ -93,20 +125,55 @@ jobs:
         name: packages-linux
         path: dist/
 
+  build-wpt:
+    name: Build WPT Package on Windows
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, '[build]')
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+        cache: 'pip'
+
+    - name: Install WPT build dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install .
+        pip install cx_Freeze
+        # Pin windows-package-tool to a verified commit for reproducible builds
+        pip install git+https://github.com/migasfree/windows-package-tool.git@7fc1365
+
+    - name: Build WPT Package
+      run: python packaging/wpt/build_wpt.py
+
+    - name: Upload WPT Artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: migasfree-agent-wpt-package
+        path: packaging/wpt/*.tar.gz
+
   release:
     name: Create GitHub Release
-    needs: [build-linux]
+    needs: [build-linux, build-wpt]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-    - uses: actions/checkout@v6
-
     - name: Download Linux Artifacts
       uses: actions/download-artifact@v7
       with:
         name: packages-linux
+        path: release-assets/
+
+    - name: Download WPT Artifact
+      uses: actions/download-artifact@v7
+      with:
+        name: migasfree-agent-wpt-package
         path: release-assets/
 
     - name: Create GitHub Release
@@ -115,6 +182,7 @@ jobs:
         files: |
           release-assets/*.deb
           release-assets/*.rpm
+          release-assets/*.tar.gz
         draft: false
         prerelease: false
         generate_release_notes: true

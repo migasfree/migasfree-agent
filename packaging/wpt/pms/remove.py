@@ -3,7 +3,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Optional
+from typing import List, Optional
 
 # Windows HKLM App Paths key location
 APP_PATHS_KEY = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths'
@@ -32,7 +32,7 @@ def _is_under_trusted_root(candidate_dir: str) -> bool:
     return False
 
 
-def _find_trusted_tool(exe_name: str, extra_candidates: Optional[list] = None) -> Optional[str]:
+def _find_trusted_tool(exe_name: str, extra_candidates: Optional[List[str]] = None) -> Optional[str]:
     """Resolves a system or Program Files executable without trusting arbitrary PATH directories."""
     for candidate in extra_candidates or []:
         if candidate and os.path.isfile(candidate):
