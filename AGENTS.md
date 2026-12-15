@@ -56,7 +56,7 @@ Apply the following generalist skills when needed:
 
 ## 6. Critical Rules
 
-1. **Security (Command Injection)**: NEVER use `asyncio.create_subprocess_shell` with unvalidated user input. ALWAYS use `shlex.split()` and `asyncio.create_subprocess_exec` to prevent shell injection.
+1. **Security (Command Injection)**: NEVER use `asyncio.create_subprocess_shell` with unvalidated user input. ALWAYS tokenize safely (`shlex.split(..., posix=True)` on POSIX / `_split_windows_command()` on Windows) and execute via `asyncio.create_subprocess_exec` to prevent shell injection.
 2. **mTLS Integrity**: Verify server certificates via `ca_file` / OS trust store (`Verify_Hostname=True` by default); when `Verify_Hostname=False`, pin trust strictly to `ca_file` without trusting OS public CAs. Fail closed on unreadable/corrupt certificate files.
 3. **Python 3.6 Support**: Maintain strict Python 3.6+ compatibility because `migasfree-agent` goes hand-in-hand with `migasfree-client` on legacy systems managed by Migasfree.
 4. **Whitelist Enforcement**: The `ALLOWED_COMMANDS` list must be the only source of truth for remote execution.

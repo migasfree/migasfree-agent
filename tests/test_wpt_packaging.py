@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import stat
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -74,8 +75,17 @@ class TestWPTInstallScript:
             wpt_install._get_log_dir()
         assert mock_run.call_count == 2
         cmds = [c[0][0] for c in mock_run.call_args_list]
-        assert any('/setowner' in cmd and '*S-1-5-32-544' in cmd for cmd in cmds)
-        assert any('*S-1-5-18:(OI)(CI)F' in cmd and '*S-1-5-32-544:(OI)(CI)F' in cmd for cmd in cmds)
+        assert any('/setowner' in cmd and '*S-1-5-32-544' in cmd and '/l' in cmd for cmd in cmds)
+        assert any('*S-1-5-18:(OI)(CI)F' in cmd and '*S-1-5-32-544:(OI)(CI)F' in cmd and '/l' in cmd for cmd in cmds)
+
+        # Rejects NTFS reparse points (junctions) even when os.path.islink is False
+        reparse_pd = tmp_path / 'reparse_pd'
+        (reparse_pd / 'migasfree-agent').mkdir(parents=True)
+        fake_stat = MagicMock(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400)
+        with patch.dict(os.environ, {'PROGRAMDATA': str(reparse_pd)}, clear=False), patch.object(
+            wpt_install.sys, 'platform', 'win32'
+        ), patch('os.lstat', return_value=fake_stat), pytest.raises(RuntimeError):
+            wpt_install._get_log_dir()
 
         # Fails closed on win32 when icacls.exe is missing
         with patch.dict(os.environ, {'PROGRAMDATA': str(win_pd)}, clear=False), patch.object(
@@ -124,6 +134,29 @@ class TestWPTInstallScript:
         assert exc.value.code == 1
         assert (target_dir / 'migasfree-agent.exe').read_text(encoding='utf-8') == 'old'
         assert not (pf_dir / 'migasfree-agent.backup').exists()
+
+        # Fresh install failure cleans up newly created target_dir instead of leaving orphans
+        fresh_pf = tmp_path / 'fresh_pf'
+        fresh_target = fresh_pf / 'migasfree-agent'
+        with patch.dict(
+            os.environ, {'WPT_INSTALL_DIR': str(src_dir), 'PROGRAMFILES': str(fresh_pf)}, clear=False
+        ), patch.object(wpt_install, 'stop_service'), patch.object(
+            wpt_install, 'register_in_app_paths', return_value=True
+        ), patch.object(wpt_install, 'create_shim', return_value=True), patch.object(
+            wpt_install, 'configure_service', return_value=False
+        ), pytest.raises(SystemExit) as exc:
+            wpt_install.main()
+        assert exc.value.code == 1
+        assert not fresh_target.exists()
+
+    def test_wait_service_deleted_polls_until_absent(self):
+        results = [MagicMock(returncode=0), MagicMock(returncode=1060)]
+        with patch.object(wpt_install.sys, 'platform', 'win32'), patch('time.sleep') as mock_sleep, patch(
+            'subprocess.run', side_effect=results
+        ) as mock_run:
+            wpt_install._wait_service_deleted(r'C:\Windows\System32\sc.exe')
+        assert mock_run.call_count == 2
+        mock_sleep.assert_called_once_with(0.5)
 
     def test_create_shim_and_update_pkg_list(self, tmp_path):
         pf_dir = tmp_path / 'pf'
@@ -212,8 +245,9 @@ class TestWPTInstallScript:
         assert (dst_dir / 'old.txt').read_text(encoding='utf-8') == 'old'
         assert not (tmp_path / 'target.staging').exists()
 
-        # Successful atomic swap clears src_dir
-        wpt_install._relocate_files(str(src_dir), str(dst_dir))
+        # Successful atomic swap + finalize clears src_dir
+        backup = wpt_install._relocate_files(str(src_dir), str(dst_dir))
+        wpt_install._finalize_relocate(str(src_dir), str(dst_dir), backup)
         assert (dst_dir / 'migasfree-agent.exe').read_text(encoding='utf-8') == 'new'
         assert not (dst_dir / 'old.txt').exists()
         assert os.listdir(src_dir) == []
@@ -250,13 +284,14 @@ class TestWPTRemoveScript:
             wpt_remove,
             '_find_trusted_tool',
             side_effect=lambda name: r'C:\Windows\System32\schtasks.exe' if name == 'schtasks.exe' else None,
-        ), patch('subprocess.run', return_value=MagicMock(returncode=1)) as mock_run:
+        ), patch('subprocess.run', return_value=MagicMock(returncode=0)) as mock_run:
             assert wpt_remove.remove_service() is True
 
-        assert mock_run.call_count == 2
+        assert mock_run.call_count == 3
         for call in mock_run.call_args_list:
             assert isinstance(call[0][0], list)
             assert call[1].get('shell', False) is False
+        assert any('/delete' in call[0][0] for call in mock_run.call_args_list)
 
     def test_remove_service_sc_fallback_when_nssm_missing(self):
         with patch.object(wpt_remove, '_get_nssm_exe', return_value=None), patch.object(
@@ -272,12 +307,17 @@ class TestWPTRemoveScript:
 
     def test_remove_service_nssm_waits_for_stop(self):
         stopped_res = MagicMock(returncode=0, stdout='STATE : 1 STOPPED\n')
+        deleted_res = MagicMock(returncode=1060, stdout='')
         with patch.object(wpt_remove, '_get_nssm_exe', return_value=r'C:\Program Files\nssm\nssm.exe'), patch.object(
             wpt_remove.sys, 'platform', 'win32'
-        ), patch.object(wpt_remove, '_find_trusted_tool', return_value=r'C:\Windows\System32\sc.exe'), patch(
-            'subprocess.run', return_value=stopped_res
+        ), patch.object(
+            wpt_remove,
+            '_find_trusted_tool',
+            side_effect=lambda name: r'C:\Windows\System32\sc.exe' if name == 'sc.exe' else None,
+        ), patch.object(wpt_remove, '_wait_service_deleted'), patch(
+            'subprocess.run', side_effect=[stopped_res, stopped_res, MagicMock(returncode=0), deleted_res]
         ) as mock_run:
-            wpt_remove.remove_service()
+            assert wpt_remove.remove_service() is True
 
         cmds = [c[0][0] for c in mock_run.call_args_list]
         assert any('query' in cmd for cmd in cmds)

@@ -40,7 +40,13 @@ def _is_under_trusted_root(candidate_dir: str) -> bool:
 
 def _which_no_cwd(exe_name: str) -> Optional[str]:
     raw_path = os.environ.get('PATH', '')
-    clean_entries = [entry.strip().strip('"') for entry in raw_path.split(os.pathsep) if entry.strip() not in ('', '.')]
+    clean_entries = []
+    for raw_entry in raw_path.split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if entry and os.path.isabs(entry):
+            clean_entries.append(entry)
+    if not clean_entries:
+        return None
     if sys.platform == 'win32':
         for entry in clean_entries:
             candidate = os.path.join(entry, exe_name)
@@ -68,7 +74,7 @@ def _find_trusted_tool(exe_name: str, extra_candidates: Optional[List[str]] = No
 
 
 def _get_nssm_exe() -> Optional[str]:
-    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
+    program_files = os.environ.get('PROGRAMFILES') or r'C:\Program Files'
     program_files_x86 = os.environ.get('PROGRAMFILES(X86)', r'C:\Program Files (x86)')
     candidates = [
         os.path.join(program_files, 'nssm', 'win64', 'nssm.exe'),
@@ -107,7 +113,7 @@ def remove_from_registry(exe_name: str) -> bool:
 
 def get_wpt_bin_dir() -> str:
     """Finds the trusted directory where wpt is installed."""
-    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
+    program_files = os.environ.get('PROGRAMFILES') or r'C:\Program Files'
     wpt_default = os.path.join(program_files, 'wpt')
     if os.path.isfile(os.path.join(wpt_default, 'wpt.exe')) or os.path.isdir(wpt_default):
         return wpt_default
@@ -175,6 +181,16 @@ def _wait_for_process_exit() -> None:
         time.sleep(0.5)
 
 
+def _wait_service_deleted(sc_exe: Optional[str]) -> None:
+    if sys.platform != 'win32' or not sc_exe:
+        return
+    for _ in range(10):
+        res = subprocess.run([sc_exe, 'query', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode != 0:
+            return
+        time.sleep(0.5)
+
+
 def remove_service() -> bool:
     """Stops and removes any NSSM/Windows service or scheduled task."""
     nssm_exe = _get_nssm_exe()
@@ -186,9 +202,25 @@ def remove_service() -> bool:
         print('Using NSSM to remove the service...')
         subprocess.run([nssm_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         _wait_for_service_stop()
-        subprocess.run(
+        _wait_for_process_exit()
+        nssm_res = subprocess.run(
             [nssm_exe, 'remove', SERVICE_NAME, 'confirm'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
+        if sc_exe:
+            _wait_service_deleted(sc_exe)
+            still_present = subprocess.run(
+                [sc_exe, 'query', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            if still_present.returncode == 0:
+                del_res = subprocess.run(
+                    [sc_exe, 'delete', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+                if del_res.returncode != 0:
+                    print(f"Error: Failed to remove service '{SERVICE_NAME}'.", file=sys.stderr)
+                    success = False
+        elif nssm_res.returncode != 0:
+            print(f"Error: NSSM failed to remove service '{SERVICE_NAME}'.", file=sys.stderr)
+            success = False
     elif sc_exe:
         query_res = subprocess.run(
             [sc_exe, 'query', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -196,6 +228,7 @@ def remove_service() -> bool:
         if query_res.returncode == 0:
             subprocess.run([sc_exe, 'stop', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             _wait_for_service_stop()
+            _wait_for_process_exit()
             del_res = subprocess.run(
                 [sc_exe, 'delete', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
@@ -204,17 +237,24 @@ def remove_service() -> bool:
                 success = False
 
     if schtasks_exe:
-        print('Attempting to remove scheduled task...')
-        end_res = subprocess.run(
-            [schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        query_task = subprocess.run(
+            [schtasks_exe, '/query', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
-        subprocess.run(
-            [schtasks_exe, '/delete', '/tn', SERVICE_NAME, '/f'],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if end_res.returncode == 0:
-            _wait_for_process_exit()
+        if query_task.returncode == 0:
+            print('Removing scheduled task...')
+            end_res = subprocess.run(
+                [schtasks_exe, '/end', '/tn', SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            if end_res.returncode == 0:
+                _wait_for_process_exit()
+            del_task = subprocess.run(
+                [schtasks_exe, '/delete', '/tn', SERVICE_NAME, '/f'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if del_task.returncode != 0:
+                print(f"Error: Failed to delete scheduled task '{SERVICE_NAME}'.", file=sys.stderr)
+                success = False
     elif not nssm_exe and not sc_exe:
         print('Error: Could not locate trusted service or schtasks management tools.', file=sys.stderr)
         return False
@@ -235,7 +275,7 @@ def main() -> None:
         success = False
 
     # 4. Clean up Program Files directory and any interrupted upgrade dirs
-    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
+    program_files = os.environ.get('PROGRAMFILES') or r'C:\Program Files'
     target_install_dir = os.path.join(program_files, 'migasfree-agent')
     for cleanup_dir in (target_install_dir, f'{target_install_dir}.staging', f'{target_install_dir}.backup'):
         if os.path.isdir(cleanup_dir):

@@ -1,5 +1,6 @@
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -41,7 +42,13 @@ def _is_under_trusted_root(candidate_dir: str) -> bool:
 
 def _which_no_cwd(exe_name: str) -> Optional[str]:
     raw_path = os.environ.get('PATH', '')
-    clean_entries = [entry.strip().strip('"') for entry in raw_path.split(os.pathsep) if entry.strip() not in ('', '.')]
+    clean_entries = []
+    for raw_entry in raw_path.split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if entry and os.path.isabs(entry):
+            clean_entries.append(entry)
+    if not clean_entries:
+        return None
     if sys.platform == 'win32':
         for entry in clean_entries:
             candidate = os.path.join(entry, exe_name)
@@ -162,30 +169,49 @@ def update_pkg_list(target_dir: str) -> None:
         raise
 
 
+def _is_reparse_or_link(path: str) -> bool:
+    """Detects symlinks and Windows NTFS directory junctions/reparse points safely."""
+    if os.path.islink(path):
+        return True
+    is_junction = getattr(os.path, 'isjunction', None)
+    if callable(is_junction) and is_junction(path):
+        return True
+    if sys.platform == 'win32':
+        with suppress(OSError):
+            st = os.lstat(path)
+            attrs = getattr(st, 'st_file_attributes', 0)
+            return bool(attrs & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400))
+    return False
+
+
+def _assert_no_reparse_descendants(base_dir: str) -> None:
+    if _is_reparse_or_link(base_dir):
+        raise RuntimeError(f"Refusing symlink/reparse directory: '{base_dir}'")
+    for root, dirs, files in os.walk(base_dir, followlinks=False):
+        for name in dirs + files:
+            candidate = os.path.join(root, name)
+            if _is_reparse_or_link(candidate):
+                raise RuntimeError(f"Refusing symlink/reparse path: '{candidate}'")
+
+
 def _get_log_dir() -> str:
-    program_data = os.environ.get('PROGRAMDATA', r'C:\ProgramData')
+    program_data = os.environ.get('PROGRAMDATA') or r'C:\ProgramData'
     base_dir = os.path.join(program_data, 'migasfree-agent')
     log_dir = os.path.join(base_dir, 'logs')
     for d in (base_dir, log_dir):
-        if os.path.islink(d):
+        if _is_reparse_or_link(d):
             raise RuntimeError(f"Refusing symlink/reparse log directory: '{d}'")
     os.makedirs(log_dir, mode=0o700, exist_ok=True)
-    for d in (base_dir, log_dir):
-        if os.path.islink(d):
-            raise RuntimeError(f"Refusing symlink/reparse log directory: '{d}'")
-
-    log_file = os.path.join(log_dir, 'agent.log')
-    if os.path.islink(log_file):
-        raise RuntimeError(f"Refusing symlink/reparse log file: '{log_file}'")
+    _assert_no_reparse_descendants(base_dir)
 
     if sys.platform == 'win32':
         icacls_exe = _find_trusted_tool('icacls.exe')
         if not icacls_exe:
             raise RuntimeError('Could not locate trusted icacls.exe to secure log directory permissions.')
         try:
-            # Reassign ownership to Builtin Administrators first to neutralize ProgramData pre-creation
+            # Reassign ownership to Builtin Administrators first without following reparse points (/l)
             subprocess.run(
-                [icacls_exe, base_dir, '/setowner', '*S-1-5-32-544', '/t', '/c'],
+                [icacls_exe, base_dir, '/setowner', '*S-1-5-32-544', '/t', '/c', '/l'],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -200,6 +226,7 @@ def _get_log_dir() -> str:
                     '*S-1-5-18:(OI)(CI)F',
                     '*S-1-5-32-544:(OI)(CI)F',
                     '/t',
+                    '/l',
                 ],
                 check=True,
                 stdout=subprocess.DEVNULL,
@@ -254,6 +281,13 @@ def configure_service(exe_path: str, install_dir: str) -> bool:
 
             print('Starting Migasfree Agent service...')
             subprocess.run([nssm_exe, 'start', SERVICE_NAME], check=True)
+            schtasks_exe = _find_trusted_tool('schtasks.exe')
+            if schtasks_exe:
+                subprocess.run(
+                    [schtasks_exe, '/delete', '/tn', SERVICE_NAME, '/f'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             print('Service created and started successfully.')
             return True
         except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
@@ -351,7 +385,7 @@ def stop_service() -> None:
             _wait_for_process_exit()
 
 
-def _relocate_files(wpt_install_dir: str, target_install_dir: str, keep_backup: bool = False) -> Optional[str]:
+def _relocate_files(wpt_install_dir: str, target_install_dir: str) -> Optional[str]:
     """Atomically swaps files from wpt_install_dir into target_install_dir with rollback."""
     if not os.path.isdir(wpt_install_dir):
         raise RuntimeError(f"WPT_INSTALL_DIR does not exist: '{wpt_install_dir}'")
@@ -377,25 +411,25 @@ def _relocate_files(wpt_install_dir: str, target_install_dir: str, keep_backup: 
             shutil.rmtree(staging_dir, ignore_errors=True)
         raise
 
-    if keep_backup:
-        return backup_dir if had_existing and os.path.exists(backup_dir) else None
+    return backup_dir if had_existing and os.path.exists(backup_dir) else None
 
-    if os.path.exists(backup_dir):
+
+def _finalize_relocate(wpt_install_dir: str, target_install_dir: str, backup_dir: Optional[str]) -> None:
+    if backup_dir and os.path.exists(backup_dir):
         shutil.rmtree(backup_dir, ignore_errors=True)
-
-    for item in os.listdir(wpt_install_dir):
-        item_path = os.path.join(wpt_install_dir, item)
-        if os.path.isfile(item_path) or os.path.islink(item_path):
-            os.remove(item_path)
-        elif os.path.isdir(item_path):
-            shutil.rmtree(item_path)
-    return None
+    if os.path.abspath(wpt_install_dir) != os.path.abspath(target_install_dir):
+        for item in os.listdir(wpt_install_dir):
+            item_path = os.path.join(wpt_install_dir, item)
+            if os.path.isfile(item_path) or os.path.islink(item_path):
+                os.remove(item_path)
+            elif os.path.isdir(item_path):
+                shutil.rmtree(item_path)
 
 
 def _rollback_relocate(target_install_dir: str, backup_dir: Optional[str]) -> None:
+    if os.path.exists(target_install_dir):
+        shutil.rmtree(target_install_dir, ignore_errors=True)
     if backup_dir and os.path.exists(backup_dir):
-        if os.path.exists(target_install_dir):
-            shutil.rmtree(target_install_dir, ignore_errors=True)
         os.replace(backup_dir, target_install_dir)
 
 
@@ -409,7 +443,7 @@ def main() -> None:
     # Stop the running service (if any) to prevent file locks
     stop_service()
 
-    program_files = os.environ.get('PROGRAMFILES', r'C:\Program Files')
+    program_files = os.environ.get('PROGRAMFILES') or r'C:\Program Files'
     target_install_dir = os.path.join(program_files, 'migasfree-agent')
     target_exe_path = os.path.join(target_install_dir, EXE_NAME)
 
@@ -417,13 +451,13 @@ def main() -> None:
 
     backup_dir: Optional[str] = None
     try:
-        backup_dir = _relocate_files(wpt_install_dir, target_install_dir, keep_backup=True)
+        backup_dir = _relocate_files(wpt_install_dir, target_install_dir)
         print('[+] Files successfully relocated.')
     except Exception as e:
         print(f'Error relocating files: {e}', file=sys.stderr)
         sys.exit(1)
 
-    # 2. Register in App Paths, create CLI shim, configure service; rollback backup on failure
+    # 2. Register in App Paths, create CLI shim, configure service; rollback on failure
     if not (
         register_in_app_paths(target_exe_path, target_install_dir)
         and create_shim(target_exe_path)
@@ -432,14 +466,7 @@ def main() -> None:
         _rollback_relocate(target_install_dir, backup_dir)
         sys.exit(1)
 
-    if backup_dir and os.path.exists(backup_dir):
-        shutil.rmtree(backup_dir, ignore_errors=True)
-    for item in os.listdir(wpt_install_dir):
-        item_path = os.path.join(wpt_install_dir, item)
-        if os.path.isfile(item_path) or os.path.islink(item_path):
-            os.remove(item_path)
-        elif os.path.isdir(item_path):
-            shutil.rmtree(item_path)
+    _finalize_relocate(wpt_install_dir, target_install_dir, backup_dir)
 
     # Update the WPT .list manifest with the actual installed paths
     update_pkg_list(target_install_dir)

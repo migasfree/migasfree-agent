@@ -11,7 +11,7 @@ In addition to reverse TCP tunneling, the Migasfree Agent supports asynchronous 
 ```mermaid
 graph TD
     subgraph Execution Security Gate
-        WS["execute_command JSON Frame"] --> Parse["shlex.split()"]
+        WS["execute_command JSON Frame"] --> Parse["shlex.split (POSIX) / _split_windows_command (Win)"]
         Parse --> Whitelist["ALLOWED_COMMANDS Check"]
         Whitelist --> ExecResolve["Resolve Binary (Reject .cmd/.bat)"]
     end
@@ -35,7 +35,7 @@ graph TD
 
 ### 2.2 No-Shell Subprocess Execution & Windows Wrapper Hardening
 
-* Commands are parsed via `shlex.split(command, posix=(sys.platform != 'win32'))` and launched exclusively with `asyncio.create_subprocess_exec(*command_parts, stdin=asyncio.subprocess.DEVNULL, ...)` — never `create_subprocess_shell` or `shell=True`.
+* Commands are parsed via `shlex.split(command, posix=True)` on POSIX and `_split_windows_command(command)` on Windows (preserving backslashes and embedded quoted substrings), and launched exclusively with `asyncio.create_subprocess_exec(*command_parts, stdin=asyncio.subprocess.DEVNULL, ...)` — never `create_subprocess_shell` or `shell=True`.
 * **Windows `.exe` Resolution**: When `base_command == 'migasfree'`, `get_migasfree_executable()` resolves `migasfree.exe` strictly from trusted locations — Windows Registry `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\migasfree.exe`, `%PROGRAMFILES%\migasfree-client\migasfree.exe` / `%PROGRAMFILES(X86)%\migasfree-client\migasfree.exe`, or `shutil.which('migasfree.exe')` under trusted system roots — and **fails closed** (`FileNotFoundError`) if none is found (never falling back to untrusted `PATH`/`CWD` or `.cmd`/`.bat` shims). `CommandExecutor.execute()` also rejects any `.cmd`/`.bat` resolved path with `exec_error`.
 
 ### 2.3 Concurrency, Environment & Timeout Guards

@@ -1,6 +1,6 @@
 # Feature 02: Relay Registration & Discovery
 
-> **Path:** `migasfree_agent/agent.py` (`load_migasfree_cid()`, `MultiProtocolAgent._fetch_relay_assignment()`, `_register()`, `_heartbeat_loop()`, `connect()`)
+> **Path:** `migasfree_agent/config.py` (`load_migasfree_cid()`), `migasfree_agent/agent.py` (`MultiProtocolAgent._fetch_relay_assignment()`, `_register()`, `_heartbeat_loop()`, `connect()`)
 > **Type:** Integration & Handshake Protocol
 > **Last Updated:** 2026-12-15
 

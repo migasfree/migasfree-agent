@@ -42,7 +42,13 @@ def _is_under_trusted_root(candidate_path: str) -> bool:
 
 def _which_no_cwd(exe_name: str) -> Optional[str]:
     raw_path = os.environ.get('PATH', '')
-    clean_entries = [entry.strip().strip('"') for entry in raw_path.split(os.pathsep) if entry.strip() not in ('', '.')]
+    clean_entries = []
+    for raw_entry in raw_path.split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if entry and os.path.isabs(entry):
+            clean_entries.append(entry)
+    if not clean_entries:
+        return None
     if sys.platform == 'win32':
         for entry in clean_entries:
             candidate = os.path.join(entry, exe_name)

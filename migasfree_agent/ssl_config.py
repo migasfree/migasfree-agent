@@ -104,7 +104,11 @@ class StrictSSLCompatAdapter(requests.adapters.HTTPAdapter):
         if not self.verify_hostname:
             kwargs['assert_hostname'] = False
         if proxy.lower().startswith('https://'):
-            kwargs.setdefault('proxy_ssl_context', build_tls_context(verify_hostname=True))
+            ca_enabled = bool(self.ca_file and os.path.isfile(self.ca_file))
+            kwargs.setdefault(
+                'proxy_ssl_context',
+                build_tls_context(verify_hostname=True, ca_file=self.ca_file, ca_enabled=ca_enabled),
+            )
         return super().proxy_manager_for(proxy, **kwargs)
 
     def cert_verify(self, conn: Any, url: str, verify: Any, cert: Any) -> None:

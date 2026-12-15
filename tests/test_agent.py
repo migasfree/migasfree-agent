@@ -69,6 +69,10 @@ class TestPython36Compatibility:
 
             asyncio_run_count = 0
             for node in ast.walk(tree):
+                if isinstance(node, ast.Import) and any(alias.name == 'dataclasses' for alias in node.names):
+                    pytest.fail(f'{filename}: dataclasses is Python 3.7+; use stdlib __init__ classes')
+                if isinstance(node, ast.ImportFrom) and node.module == 'dataclasses':
+                    pytest.fail(f'{filename}: dataclasses is Python 3.7+; use stdlib __init__ classes')
                 if (
                     isinstance(node, ast.ImportFrom)
                     and node.module == '__future__'
@@ -825,6 +829,37 @@ class TestCLIConfigAndExecutable:
         payload = json.loads(agent.websocket.send.call_args[0][0])
         assert payload['type'] == 'exec_error'
         assert 'timed out' in payload['error']
+
+    @mark_asyncio
+    async def test_execute_command_timeout_kills_posix_process_group(self, agent):
+        import signal
+
+        agent.websocket = AsyncMock()
+        mock_process = MagicMock()
+        mock_process.returncode = None
+        mock_process.pid = 43210
+
+        async def slow_read(_size):
+            await asyncio.sleep(0.5)
+            return b''
+
+        mock_process.stdout = AsyncMock()
+        mock_process.stdout.read = slow_read
+        mock_process.stderr = AsyncMock()
+        mock_process.stderr.read = AsyncMock(return_value=b'')
+        mock_process.wait = AsyncMock(side_effect=[asyncio.TimeoutError, -9])
+
+        with patch.object(sys, 'platform', 'linux'), patch('os.killpg', create=True) as mock_killpg, patch(
+            'asyncio.create_subprocess_exec', AsyncMock(return_value=mock_process)
+        ), patch('migasfree_agent.executor.COMMAND_EXEC_TIMEOUT', 0.01):
+            await agent._handle_execute_command(
+                {'type': 'execute_command', 'command': 'migasfree sync', 'exec_id': 't-pg'}
+            )
+
+        assert [c[0] for c in mock_killpg.call_args_list] == [
+            (43210, signal.SIGTERM),
+            (43210, signal.SIGKILL),
+        ]
 
     def test_main_handles_keyboard_interrupt(self):
         with patch('migasfree_agent.agent._async_main', MagicMock()), patch(

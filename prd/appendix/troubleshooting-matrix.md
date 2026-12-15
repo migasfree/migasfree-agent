@@ -14,7 +14,7 @@ The agent runs on both Linux and Windows (Python 3.6+ runtime compatibility alig
 | Operational Aspect | Linux Platform | Windows Platform |
 |--------------------|----------------|------------------|
 | **Executable/Service** | `systemd` daemon (`migasfree-agent.service`) | Frozen `migasfree-agent.exe` via NSSM / `schtasks` (WPT) or Python service |
-| **Configuration Discovery** | `migasfree --quiet conf --json` (reads `/etc/migasfree-client/migasfree.conf`) | `migasfree --quiet conf --json` (resolves `migasfree.exe` via `PATH` / `App Paths` / `%PROGRAMFILES%\migasfree-client\` or `%PROGRAMFILES(X86)%\migasfree-client\`) |
+| **Configuration Discovery** | `migasfree --quiet conf --json` (reads `/etc/migasfree-client/migasfree.conf`) | `migasfree --quiet conf --json` (resolves `migasfree.exe` via `App Paths` / `%PROGRAMFILES%\migasfree-client\` or `%PROGRAMFILES(X86)%\migasfree-client\` / trusted-root `PATH`) |
 | **Client SSL Certificate Path** | Derived from `ca_file` (`/var/migasfree-client/mtls/{fqdn}/`) | Derived from `ca_file` (`%PROGRAMDATA%\migasfree-client\mtls\{fqdn}\`) |
 | **Default SSH Port Forward** | `22` (routes to `sshd`) | `22` (routes to OpenSSH Server service) |
 | **Desktop screen-sharing** | `5900` (VNC server) | `3389` (Remote Desktop / RDP) |
@@ -30,7 +30,7 @@ Remote command executions (`execute_command`) and local socket tunneling require
 > **Privilege Escalation Defenses**:
 >
 > * **Linux**: The agent daemon runs as `root` to execute `migasfree` administrative commands. Execution is strictly restricted to `ALLOWED_COMMANDS = ['migasfree']` via `asyncio.create_subprocess_exec` (`shlex.split`, no shell).
-> * **Windows**: The agent service runs under `LocalSystem`. It resolves `migasfree.exe` directly and explicitly **refuses** `.cmd`/`.bat` wrappers during `execute_command` so `cmd.exe /c` is never invoked.
+> * **Windows**: The agent service runs under `LocalSystem`. It parses arguments via `_split_windows_command()`, resolves `migasfree.exe` directly from trusted paths, and explicitly **refuses** `.cmd`/`.bat` wrappers during `execute_command` so `cmd.exe /c` is never invoked.
 
 ---
 

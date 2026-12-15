@@ -111,7 +111,7 @@ All messages are JSON-encoded text strings using `"type"` as the discriminator. 
 | `start_tcp_tunnel` | Controller request | Open loopback TCP connection and spawn reader/writer tasks |
 | `tunnel_data` | Controller traffic | Enqueue decoded bytes into per-tunnel `asyncio.Queue` |
 | `close_tcp_tunnel` | Controller disconnect | Close TCP socket, cancel writer task, and send `tunnel_closed` |
-| `execute_command` | Remote CLI request | Parse via `shlex.split`, check `ALLOWED_COMMANDS`, execute `migasfree` without shell |
+| `execute_command` | Remote CLI request | Parse via `shlex.split(..., posix=True)` (POSIX) / `_split_windows_command()` (Windows), check `ALLOWED_COMMANDS`, execute `migasfree` without shell |
 
 ---
 
