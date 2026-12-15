@@ -35,7 +35,7 @@ jobs:
       run: ruff format --check .
 
     - name: Type check with Mypy
-      run: mypy migasfree_agent/ packaging/wpt/
+      run: mypy migasfree_agent/ packaging/wpt/ setup_msi.py
 
   test:
     needs: lint-and-type-check
@@ -143,7 +143,7 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install .
-        pip install cx_Freeze
+        pip install "cx_Freeze>=7.2,<9.0"
         # Pin windows-package-tool to a verified commit for reproducible builds
         pip install git+https://github.com/migasfree/windows-package-tool.git@7fc1365
 

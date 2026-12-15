@@ -22,6 +22,7 @@ TUNNEL_CONNECT_TIMEOUT = 5.0
 TUNNEL_CLOSE_TIMEOUT = 2.0
 MAX_CONCURRENT_TUNNELS = 50
 TUNNEL_WRITE_QUEUE_SIZE = 256
+TUNNEL_WRITE_QUEUE_MAX_BYTES = 4 * 1024 * 1024
 BUFFER_SIZE = 8192
 
 SendJsonFn = Callable[[dict], Coroutine[Any, Any, bool]]
@@ -40,6 +41,7 @@ class TunnelInfo:
     client_cn: Optional[str] = None
     write_queue: Optional[asyncio.Queue] = None
     writer_task: Optional[asyncio.Task] = None
+    queued_bytes: int = 0
 
 
 def is_port_open(port: int) -> bool:
@@ -195,6 +197,9 @@ class TunnelManager:
                 data = await write_queue.get()
                 if data is None:
                     break
+                tunnel = self.tunnels.get(tunnel_id)
+                if tunnel is not None:
+                    tunnel.queued_bytes = max(0, tunnel.queued_bytes - len(data))
                 writer.write(data)
                 await writer.drain()
         except asyncio.CancelledError:
@@ -240,7 +245,15 @@ class TunnelManager:
         try:
             data = bytes.fromhex(data_hex)
             if tunnel.write_queue is not None:
+                if tunnel.queued_bytes + len(data) > TUNNEL_WRITE_QUEUE_MAX_BYTES:
+                    logger.error(
+                        f'Write queue byte limit ({TUNNEL_WRITE_QUEUE_MAX_BYTES}) exceeded '
+                        f'for tunnel {tunnel_id}; closing slow tunnel.'
+                    )
+                    await self.close_tunnel(tunnel_id)
+                    return
                 tunnel.write_queue.put_nowait(data)
+                tunnel.queued_bytes += len(data)
             else:
                 tunnel.writer.write(data)
                 await tunnel.writer.drain()

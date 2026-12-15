@@ -106,9 +106,10 @@ warn_unused_configs = true
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
 
-# websockets ships without py.typed / stubs — ignore missing imports.
+# Third-party modules shipped without py.typed / stubs — ignore missing imports.
 [[tool.mypy.overrides]]
 module = [
+    "cx_Freeze",
     "websockets",
     "websockets.*",
 ]

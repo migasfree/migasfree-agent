@@ -433,34 +433,31 @@ class MultiProtocolAgent:
             try:
                 if not self.server_url:
                     self.server_url = await self._fetch_relay_assignment()
-                    if not self.server_url:
-                        await asyncio.sleep(delay + random.uniform(0, 1))
-                        delay = min(delay * 2, MAX_RECONNECT_DELAY)
-                        continue
 
-                logger.info(f'Connecting to {self.server_url}')
-                headers = {'X-Agent-ID': str(self.agent_id)}
-                connect_kwargs = self._build_connect_kwargs()
+                if self.server_url:
+                    logger.info(f'Connecting to {self.server_url}')
+                    headers = {'X-Agent-ID': str(self.agent_id)}
+                    connect_kwargs = self._build_connect_kwargs()
 
-                async with self._connect_websocket(connect_kwargs, headers) as ws:
-                    self.websocket = ws
-                    logger.info('Connection established')
-                    await self._register()
-                    connected = True
-                    delay = RECONNECT_DELAY
+                    async with self._connect_websocket(connect_kwargs, headers) as ws:
+                        self.websocket = ws
+                        logger.info('Connection established')
+                        await self._register()
+                        connected = True
+                        delay = RECONNECT_DELAY
 
-                    # Start periodic heartbeat task
-                    heartbeat_task = asyncio.ensure_future(self._heartbeat_loop())
-                    try:
-                        await self._handle_messages()
-                    finally:
-                        heartbeat_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await heartbeat_task
-                        await self._cleanup_session_resources()
+                        # Start periodic heartbeat task
+                        heartbeat_task = asyncio.ensure_future(self._heartbeat_loop())
+                        try:
+                            await self._handle_messages()
+                        finally:
+                            heartbeat_task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await heartbeat_task
+                            await self._cleanup_session_resources()
 
-                logger.warning('Disconnected from Relay')
-                self.server_url = None
+                    logger.warning('Disconnected from Relay')
+                    self.server_url = None
 
             except asyncio.CancelledError:
                 await self._cleanup_session_resources()
@@ -470,8 +467,7 @@ class MultiProtocolAgent:
                 await self._cleanup_session_resources()
                 self.server_url = None
 
-            wait_time = delay + random.uniform(0, 1)
-            await asyncio.sleep(wait_time)
+            await asyncio.sleep(delay + random.uniform(0, 1))
             if not connected:
                 delay = min(delay * 2, MAX_RECONNECT_DELAY)
 

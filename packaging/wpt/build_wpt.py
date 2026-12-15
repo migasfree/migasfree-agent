@@ -15,9 +15,12 @@ def build_pms_package() -> None:
 
     print(f'[*] Project root identified: {project_root}')
 
-    # 2. Clean previous cx_Freeze output to avoid packaging stale builds
+    # 2. Clean previous cx_Freeze output and stale .tar.gz archives before building
     if os.path.exists(build_dir):
         shutil.rmtree(build_dir)
+    for entry in os.listdir(script_dir):
+        if entry.endswith('.tar.gz'):
+            os.remove(os.path.join(script_dir, entry))
 
     print('[*] Compiling migasfree-agent via cx_Freeze...')
     try:
@@ -57,6 +60,8 @@ def build_pms_package() -> None:
     finally:
         if os.path.exists(wpt_source_dir):
             shutil.rmtree(wpt_source_dir, ignore_errors=True)
+        if os.path.exists(build_dir):
+            shutil.rmtree(build_dir, ignore_errors=True)
 
 
 if __name__ == '__main__':

@@ -899,3 +899,50 @@ class TestCLIConfigAndExecutable:
         ), patch('migasfree_agent.agent._async_main', MagicMock(return_value=mock_coro)):
             main()
         fake_loop.run_until_complete.assert_called_once_with(mock_coro)
+
+    @mark_asyncio
+    async def test_execute_filters_loader_env_and_windows_shlex(self, agent):
+        agent.websocket = AsyncMock()
+        mock_process = AsyncMock()
+        mock_process.returncode = None
+        mock_process.stdout.read.side_effect = [b'']
+        mock_process.stderr.read.side_effect = [b'']
+        mock_process.wait.return_value = 0
+
+        with patch.dict(
+            os.environ,
+            {'LD_PRELOAD': '/tmp/evil.so', 'PYTHONPATH': '/tmp/evil', 'SAFE_VAR': 'ok'},
+            clear=False,
+        ), patch('migasfree_agent.executor.sys.platform', 'win32'), patch(
+            'migasfree_agent.agent.get_migasfree_executable', return_value=r'C:\Program Files\migasfree.exe'
+        ), patch('asyncio.create_subprocess_exec', return_value=mock_process) as mock_exec:
+            await agent._handle_execute_command(
+                {'type': 'execute_command', 'command': r'migasfree --dir "C:\Temp\dir"', 'exec_id': 'win-1'}
+            )
+
+        args = mock_exec.call_args[0]
+        assert args == (r'C:\Program Files\migasfree.exe', '--dir', r'C:\Temp\dir')
+        env = mock_exec.call_args[1]['env']
+        assert 'LD_PRELOAD' not in env
+        assert 'PYTHONPATH' not in env
+        assert env['SAFE_VAR'] == 'ok'
+
+    @mark_asyncio
+    async def test_write_tcp_tunnel_byte_limit_closes_slow_tunnel(self, agent):
+        from migasfree_agent.tunnels import TUNNEL_WRITE_QUEUE_MAX_BYTES
+
+        agent.websocket = AsyncMock()
+        q: asyncio.Queue = asyncio.Queue(maxsize=256)
+        mock_writer = MagicMock()
+        mock_writer.wait_closed = AsyncMock()
+        agent.tcp_tunnels['big'] = TunnelInfo(
+            reader=MagicMock(),
+            writer=mock_writer,
+            service='ssh',
+            port=22,
+            start_time=0.0,
+            write_queue=q,
+            queued_bytes=TUNNEL_WRITE_QUEUE_MAX_BYTES - 1,
+        )
+        await agent._write_tcp_tunnel('big', b'hello'.hex())
+        assert 'big' not in agent.tcp_tunnels

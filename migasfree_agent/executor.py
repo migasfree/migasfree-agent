@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import shlex
+import sys
 from contextlib import suppress
 from typing import Any, Callable, Coroutine, Optional
 
@@ -16,6 +17,7 @@ ALLOWED_COMMANDS = ['migasfree']
 COMMAND_EXEC_TIMEOUT = 1800
 MAX_CONCURRENT_COMMANDS = 10
 STREAM_READ_SIZE = 8192
+_LOADER_ENV_VARS = frozenset({'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'PYTHONPATH', 'PYTHONHOME'})
 
 SendJsonFn = Callable[[dict], Coroutine[Any, Any, bool]]
 
@@ -89,11 +91,16 @@ class CommandExecutor:
                 logger.error('Invalid execute_command message: missing command or exec_id')
                 return
 
+            posix_split = sys.platform != 'win32'
             try:
-                command_parts = shlex.split(command)
+                command_parts = shlex.split(command, posix=posix_split)
             except ValueError as e:
                 await self.send_exec_error(exec_id, f'Invalid command syntax: {e}')
                 return
+            if not posix_split:
+                command_parts = [
+                    p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p for p in command_parts
+                ]
 
             if not command_parts:
                 await self.send_exec_error(exec_id, 'Empty command')
@@ -118,9 +125,9 @@ class CommandExecutor:
 
             logger.info(f'Executing command from {client_cn}: {" ".join(command_parts)}')
 
-            # Inherit current environment, then apply forced terminal/color/buffering defaults
+            # Inherit current environment (minus loader/import injection vars), then force defaults
             env = {
-                **{k: v for k, v in os.environ.items() if isinstance(v, str)},
+                **{k: v for k, v in os.environ.items() if isinstance(v, str) and k.upper() not in _LOADER_ENV_VARS},
                 'TERM': 'xterm-256color',
                 'FORCE_COLOR': '1',
                 'CLICOLOR_FORCE': '1',
