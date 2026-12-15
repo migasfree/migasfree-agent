@@ -10,7 +10,7 @@
 - **Language**: Python 3.6+
 - **Network Stack**: `asyncio`, `websockets`, `requests`.
 - **Security**: mTLS (Mutual TLS) using `migasfree-client` certificate infrastructure.
-- **Packaging**: Debian (.deb), RPM (.rpm), and Windows (NSSM service).
+- **Packaging**: Debian (.deb), RPM (.rpm), and Windows WPT (`migasfree-agent.exe` / NSSM service).
 
 ## 2. Setup & Commands
 
@@ -19,7 +19,7 @@ Always use a virtual environment (e.g., `.venv`).
 - **Install Dependencies**: `pip install -e .[dev]`
 - **Run Agent (Local)**: `python migasfree_agent/agent.py`
 - **Build Packages (Linux)**: `./build.sh`
-- **Build Package (Windows)**: `build.bat`
+- **Build Package (Windows WPT)**: `python packaging/wpt/build_wpt.py`
 - **Lint Code**: `ruff check migasfree_agent/`
 - **Type Check**: `mypy migasfree_agent/`
 - **Format Code**: `ruff format migasfree_agent/`

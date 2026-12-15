@@ -57,9 +57,9 @@ The project version is centrally defined in `pyproject.toml`. This is the single
 
 - Python packaging (`pip`).
 - Linux packages (`.deb`, `.rpm`).
-- Windows distributables (`.zip`).
+- Windows WPT executable (`setup_msi.py` / `cx_Freeze`).
 
-To update the version, modify the `version` field in `[project]` section of `pyproject.toml`.
+To update the version, modify the `version` field in `[project]` section of `pyproject.toml` and `packaging/wpt/pms/metadata.json`.
 
 ### Generating Packages
 
@@ -76,15 +76,15 @@ This generates:
 - `dist/migasfree-agent_VERSION_all.deb`
 - `dist/migasfree-agent-VERSION-1.noarch.rpm`
 
-#### Windows (ZIP Bundle)
+#### Windows (WPT Bundle)
 
 ```powershell
-.\build.bat [OVERRIDE_VERSION]
+python packaging/wpt/build_wpt.py
 ```
 
-This generates:
+This freezes `migasfree-agent.exe` via `cx_Freeze` and generates:
 
-- `dist/migasfree-agent-VERSION-windows.zip`
+- `packaging/wpt/migasfree-agent-*.tar.gz`
 
 ---
 

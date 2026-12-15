@@ -27,17 +27,16 @@ Practical guides for deploying the Migasfree Agent across different platforms an
    sudo journalctl -u migasfree-agent -f
    ```
 
-### Windows (NSSM Service)
+### Windows (WPT & NSSM Service)
 
-The agent on Windows is typically managed using the **Non-Sucking Service Manager (NSSM)** for maximum reliability.
+The agent on Windows is distributed as a frozen standalone executable (`migasfree-agent.exe`) via **WPT** (`windows-package-tool`), which automatically registers the executable in Windows App Paths and configures the service via **NSSM** (falling back to `schtasks` if NSSM is not installed).
 
-#### Automatic Install
+#### Automatic Install (WPT)
 
-Run the provided installer as **Administrator**:
+Run as **Administrator**:
 
 ```cmd
-cd packaging\windows
-install.bat
+wpt install migasfree-agent
 ```
 
 #### Manual Configuration
@@ -94,13 +93,15 @@ chmod +x build.sh
 
 The resulting packages will be in the `dist/` directory.
 
-### Building Windows Bundle (.zip)
+### Building Windows WPT Package
 
-Run on a Windows machine with Python installed:
+Run on a Windows machine with Python 3.12+, `cx_Freeze`, and `wpt` installed:
 
 ```cmd
-build.bat 1.2.0
+python packaging\wpt\build_wpt.py
 ```
+
+The resulting WPT package archive will be generated in `packaging\wpt\`.
 
 ---
 
